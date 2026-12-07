@@ -318,3 +318,24 @@ test('Premium dubbing is marked from b-prem_translator and free voices stay unma
   const post=h.calls.find(c=>c.method==='POST');
   assert.equal(new URLSearchParams(post.body).get('translator_id'),'701');
 });
+
+test('cloud resume opens verified page and selection without auto-play or Netlify history overwrite',()=>{
+  const html='<script>initCDNSeriesEvents(51560,702,0,0)</script>'+
+    '<ul id="translators-list"><li data-translator_id="701">Other</li><li data-translator_id="702">Studio</li></ul>'+
+    '<ul class="b-simple_seasons__list"><li class="b-simple_season__item" data-tab_id="1">Сезон 1</li></ul>'+
+    '<ul class="b-simple_episodes__list"><li class="b-simple_episode__item" data-season_id="1" data-episode_id="1">1 серия</li></ul>';
+  const h=harness({response:html,progressItems:[{translator:'701',position:999}]});
+  const rec={media_key:'tmdb:tv:1234',episode_key:'s1:e1',source_kind:'hdrezka',
+    source_key:'hdrezka:51560:1:1:702',source_recipe:{film_id:'51560',season_id:'1',episode_id:'1',translator_id:'702',voice_label:'Studio'},
+    watched_state:'in_progress',position_seconds:120,duration_seconds:1000};
+  const card={id:1234,source:'tmdb',media_type:'tv',name:'Test',rezka_url:'https://flymaterez.net/series/drama/test.html'};
+  assert.equal(h.w.LampaHDRezkaResume.open(card,rec,{}),true);
+  assert.equal(h.errors.length,0);
+  assert.equal(h.config.filter.last.values.find(v=>v.stype==='voice').subtitle,'Studio');
+  assert.match(h.scrolls[0].elements[0].children[0].children[0].content,/Продолжить/);
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+  assert.equal(h.calls.filter(c=>c.url.includes('/v1/watch/progress')).length,0);
+  assert.equal(card.rezka_resume_position,undefined);
+  assert.equal(h.w.LampaHDRezkaResume.open({...card,id:4321},rec,{}),false);
+  assert.equal(h.pushes.length,1);
+});
