@@ -644,6 +644,49 @@
             console.log('REZKA', 'Watch save:', message);
         });
     }
+
+    // Optional, read-only diagnostics. Resolve the coordinator at launch, not
+    // bootstrap, so missing/older/reloaded Sync Pro cannot break playback.
+    function rezkaShadowPrepare(info, movie, voice, season, episode, play) {
+        try {
+            var sync = window.LampaSyncPro;
+            var api = sync && sync.hdrezkaShadow;
+            if (!api || api.version !== 1 || typeof api.prepare !== 'function') return;
+            function id(value) { return value == null ? '' : String(value); }
+            function numberLabel(value, kind) {
+                var label = String(value || '').trim();
+                var match = kind === 'season' ?
+                    label.match(/^(?:сезон\s+(\d{1,3})|(\d{1,3})\s+сезон)$/i) :
+                    label.match(/^(?:серия\s+(\d{1,4})|(\d{1,4})\s+серия)$/i);
+                if (!match) return '';
+                var n = Number(match[1] || match[2]);
+                return kind === 'episode' && n < 1 ? '' : String(n);
+            }
+            var source = String(movie && movie.source || '').toLowerCase();
+            var kind = String(movie && (movie.media_type || movie.type) || '').toLowerCase();
+            var tmdb = id(movie && (movie.tmdb_id || movie.id));
+            // Never infer identity from a name, provider ID, search order, or
+            // unchecked generic card ID. Even this canonical ID is a candidate.
+            var media = /^(tmdb|themoviedb)$/.test(source) &&
+                /^[1-9]\d{0,11}$/.test(tmdb) &&
+                kind === (info.is_series ? 'tv' : 'movie') ?
+                'tmdb:' + kind + ':' + tmdb : '';
+            var sn = numberLabel(season && season.name, 'season');
+            var en = numberLabel(episode && episode.name, 'episode');
+            var ep = info.is_series ? (sn !== '' && en !== '' ? 's'+sn+':e'+en : '') : 'movie';
+            var marker = api.prepare({
+                schema: 1, media_key: media, episode_key: ep,
+                source_recipe: {film_id: id(info.film_id),
+                    season_id: info.is_series ? id(season && season.id) : '0',
+                    episode_id: info.is_series ? id(episode && episode.episode_id) : '0',
+                    translator_id: id(voice && voice.id),
+                    voice_label: String(voice && voice.name || '').trim()}
+            });
+            if (typeof marker === 'string' && marker)
+                play.__lsp_hdrezka_shadow_v1 = marker;
+        } catch (ignore) { /* Diagnostics must never interrupt playback. */ }
+    }
+
     function rezkaWatchLaunch(info, movie, voice, season, episode, stream) {
         if (!getBridge()) return;
         var title = String(movie && (movie.title || movie.name) || '').trim();
@@ -914,12 +957,16 @@
                             rezkaWatchLaunch(info, object.movie || {}, voice,
                                 info.is_series ? season : null,
                                 info.is_series ? ep : null, data.file);
-                            Lampa.Player.play({
+                            var play = {
                                 url: data.file,
                                 title: object.movie.title || object.movie.name || '',
                                 quality: data.quality,
                                 subtitles: data.subtitles
-                            });
+                            };
+                            rezkaShadowPrepare(info, object.movie || {}, voice,
+                                info.is_series ? season : null,
+                                info.is_series ? ep : null, play);
+                            Lampa.Player.play(play);
                             Lampa.Player.playlist([{
                                 url: data.file,
                                 title: object.movie.title || object.movie.name || '',
