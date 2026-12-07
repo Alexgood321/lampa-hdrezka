@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.12',
+        version: '1.7.13',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -2617,6 +2617,206 @@
         });
     }
 
+    var cubPreflightCore=(function(){
+        /* CUB_PREFLIGHT_BEGIN */
+// Pure read-only planning helpers. A unique search result is never a verified mapping.
+function normTitle(x) {
+    return typeof x === 'string' ? x.toLowerCase().replace(/ё/g,'е').replace(/[\s.,:;!?«»“”"'()\[\]{}\-_–—]+/g,'').trim() : '';
+}
+function mediaIdentity(item,domain) {
+    if(!item||typeof item.title!=='string'||!item.title.trim()||item.title.length>200)return null;
+    try {
+        var url=new URL(item.url,domain),root=new URL(domain);
+        if(!/^https?:$/.test(url.protocol)||url.origin!==root.origin||url.username||url.password)return null;
+        var match=url.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/[^?#]+\.html\/?$/i);
+        if(!match)return null;
+        var kind=match[1].toLowerCase(),year=String(item.year||'');
+        return {key:url.pathname.replace(/\/$/,''),title:item.title.trim(),year:/^(19|20)\d{2}$/.test(year)?year:'',
+            kind:kind==='films'?'movie':kind==='series'||kind==='tv-series'?'tv':''};
+    }catch(ignore){return null;}
+}
+function parseCubDump(raw) {
+    try {
+        if(typeof raw==='string'){
+            if(raw.length>4000000)return {ok:false,reason:'dump_too_large'};
+            raw=JSON.parse(raw);
+        }
+        if(!raw||!Array.isArray(raw.bookmarks)||raw.bookmarks.length>10000||
+            !Number.isSafeInteger(raw.version)||raw.version<0)return {ok:false,reason:'invalid_dump'};
+        var entries=[];
+        for(var i=0;i<raw.bookmarks.length;i++){
+            var row=raw.bookmarks[i];
+            if(!row||typeof row.type!=='string'||!(/^[1-9]\d{0,11}$/.test(String(row.card_id))))
+                return {ok:false,reason:'invalid_bookmark'};
+            var card=row.data;
+            if(typeof card==='string'){try{card=JSON.parse(card);}catch(ignore){card=null;}}
+            var kind=card&&card.original_name&&!card.original_title?'tv':
+                card&&card.original_title&&!card.original_name?'movie':'';
+            var valid=card&&String(card.id)===String(row.card_id)&&
+                (card.source==='tmdb'||card.source==='cub');
+            entries.push({type:row.type,id:String(row.card_id),kind:valid?kind:''});
+        }
+        return {ok:true,version:raw.version,entries:entries};
+    }catch(ignore){return {ok:false,reason:'invalid_dump'};}
+}
+function inspectCandidate(item,answer,dump,group) {
+    if(!item||!item.kind||!item.year||!normTitle(item.title))return {status:'missing_identity'};
+    if(!dump||!dump.ok||['book','history'].indexOf(group)<0)return {status:'cub_unverified'};
+    if(!answer||!answer[item.kind]||!Array.isArray(answer[item.kind].results))return {status:'search_unavailable'};
+    var source=answer[item.kind],candidates=[],seen=Object.create(null),wanted=normTitle(item.title);
+    if(Number(source.total_pages)>1)return {status:'search_partial'};
+    for(var i=0;i<source.results.length;i++){
+        var c=source.results[i];
+        if(!c||!(/^[1-9]\d{0,11}$/.test(String(c.id)))||
+            (c.source&&c.source!=='tmdb')||(c.media_type&&c.media_type!==item.kind))continue;
+        var isTV=item.kind==='tv';
+        var year=String(isTV?c.first_air_date||'':c.release_date||'').slice(0,4);
+        var names=isTV?[c.name,c.original_name]:[c.title,c.original_title];
+        if(year!==item.year||!names.some(function(n){return normTitle(n)===wanted;}))continue;
+        var id=String(c.id);
+        if(!seen[id]){seen[id]=true;candidates.push({id:id,kind:item.kind});}
+    }
+    if(!candidates.length)return {status:'no_exact_candidate'};
+    if(candidates.length!==1)return {status:'ambiguous'};
+    var match=candidates[0],existing=dump.entries.filter(function(e){return e.id===match.id;});
+    if(existing.some(function(e){return e.kind!==match.kind;}))return {status:'id_conflict',id:match.id};
+    if(existing.some(function(e){return e.type===group;}))return {status:'already_present',id:match.id};
+    return {status:'review_required',id:match.id};
+}
+function sampleItems(rows,domain,limit) {
+    var seen=Object.create(null),items=[],invalid=0,duplicates=0,skipped=0;
+    (Array.isArray(rows)?rows:[]).forEach(function(row){
+        var item=mediaIdentity(row,domain);
+        if(!item){invalid++;return;}
+        if(seen[item.key]){duplicates++;return;}
+        seen[item.key]=true;
+        if(items.length>=limit){skipped++;return;}
+        items.push(item);
+    });
+    return {items:items,invalid:invalid,duplicates:duplicates,skipped:skipped};
+}
+        /* CUB_PREFLIGHT_END */
+        return {mediaIdentity:mediaIdentity,parseCubDump:parseCubDump,inspectCandidate:inspectCandidate,sampleItems:sampleItems};
+    })();
+
+    // Explicit, bounded preflight. No Favorite.add, Timeline.update, server
+    // mutation, persistent queue, or automatic startup work.
+    var cubPreflightBusy=false;
+    function cubPreflightContext(){
+        var account=Lampa.Account,permit=account&&account.Permit;
+        var profile=permit&&permit.profile;
+        if(!permit||!permit.sync||!permit.token||!profile||profile.id==null||
+            !account.Api||typeof account.Api.load!=='function')return null;
+        return {token:permit.token,profile:String(profile.id),domain:getDomain(),
+            bridge:getBridge(),bridgeToken:getBridgeToken(),login:String(Lampa.Storage.get(STORAGE.login,'')||''),
+            cookie:getCookie(),status:String(Lampa.Storage.get(STORAGE.status,'')||'')};
+    }
+    function cubPreflightSame(a){
+        var b=cubPreflightContext();
+        return !!b&&Object.keys(a).every(function(k){return a[k]===b[k];});
+    }
+    function cubPreflightRun(){
+        if(cubPreflightBusy)return Lampa.Noty.show('CUB: проверка уже выполняется');
+        if(!Lampa.Select||typeof Lampa.Select.show!=='function')return Lampa.Noty.show('CUB: меню недоступно');
+        var ctx=cubPreflightContext();
+        if(!ctx)return Lampa.Noty.show('CUB: войдите в аккаунт и включите синхронизацию');
+        cubPreflightBusy=true;
+        var ended=false,timeout=null,rows=[],favorites=null,history=null,dump=null;
+        function finish(reason){
+            if(ended)return;
+            ended=true;clearTimeout(timeout);cubPreflightBusy=false;
+            if(!cubPreflightSame(ctx)){rows=[];reason='Аккаунт, профиль или источник изменился. Результат отброшен.';}
+            if(reason)rows.unshift({title:reason});
+            rows.unshift({title:'Только диагностика · записей в CUB: 0'});
+            Lampa.Select.show({title:'HDRezka → CUB: проверка',items:rows,onSelect:function(){}});
+        }
+        function guard(){if(ended)return false;if(!cubPreflightSame(ctx)){finish('Контекст изменился');return false;}return true;}
+        function read(path,cb){
+            var settled=false,t=setTimeout(function(){if(!settled){settled=true;if(guard())cb('Таймаут',null);}},16000);
+            function done(err,html){
+                if(settled)return;settled=true;clearTimeout(t);
+                if(!guard())return;
+                if(err||typeof html!=='string'||html.length>2000000)return cb('Недоступно или слишком большой ответ',null);
+                if(/just a moment|cf-challenge|challenge-form|loginForm/i.test(html))return cb('Требуется авторизация или проверка браузера',null);
+                cb(null,html);
+            }
+            try{rezkaFetchFavorites(path,done);}catch(ignore){done('Ошибка чтения',null);}
+        }
+        timeout=setTimeout(function(){finish('Лимит времени; частичный отчёт');},90000);
+        Lampa.Noty.show('CUB: проверяем источники без записи…');
+        read('/favorites/',function(err,html){
+            if(!err){try{favorites=rezkaParseFavorites(html,1);}catch(ignore){err='Ошибка разбора';}}
+            if(err||!favorites||favorites.error){
+                favorites=null;rows.push({title:'Избранное HD: не подтверждено'});
+            }else rows.push({title:'Избранное HD, первая страница: '+favorites.items.length+
+                ' · коллекций: '+favorites.cats.length+' · далее: '+(favorites.next?'да':'не выявлено')});
+            read('/continue/',function(err,html){
+                if(!err&&/b-videosaves/.test(html)){try{history=rezkaParseContinue(html);}catch(ignore){err='Ошибка разбора';}}
+                if(err||!history||history.error){
+                    history=null;rows.push({title:'Досмотреть HD: не подтверждено'});
+                }else rows.push({title:'Досмотреть HD, первая страница: '+history.items.length+' · не полный журнал'});
+                readNetlify();
+            });
+        });
+        function readNetlify(){
+            if(!guard())return;
+            if(!getBridge()){rows.push({title:'Netlify: не настроен'});readCub();return;}
+            var settled=false,t=setTimeout(function(){done(null);},16000);
+            function done(items){
+                if(settled)return;settled=true;clearTimeout(t);if(!guard())return;
+                rows.push({title:Array.isArray(items)?'Netlify: '+items.length+' последних карточек (без подтверждения аккаунта)':'Netlify: не подтверждено'});
+                readCub();
+            }
+            try{rezkaWatchRequest('GET',null,function(data){done(data&&Array.isArray(data.items)?data.items:null);},function(){done(null);});}
+            catch(ignore){done(null);}
+        }
+        function readCub(){
+            if(!guard())return;
+            try{
+                Lampa.Account.Api.load('bookmarks/dump',{dataType:'text'}).then(function(raw){
+                    if(!guard())return;
+                    dump=cubPreflightCore.parseCubDump(raw);
+                    if(!dump.ok)return finish('CUB: формат свежего списка не подтверждён');
+                    rows.push({title:'CUB: свежий список '+dump.entries.length+' закладок; ревизия '+dump.version});
+                    preview();
+                }).catch(function(){if(guard())finish('CUB: серверный список недоступен');});
+            }catch(ignore){finish('CUB: интерфейс чтения недоступен');}
+        }
+        function preview(){
+            var f=cubPreflightCore.sampleItems(favorites?favorites.items:[],ctx.domain,5);
+            var historyRows=history?history.items.map(function(item){
+                var year=String(item.details||'').match(/\b(?:19|20)\d{2}\b/);
+                return {title:item.title,url:item.url,year:year?year[0]:''};
+            }):[];
+            var h=cubPreflightCore.sampleItems(historyRows,ctx.domain,5);
+            rows.push({title:'Выборка: '+(f.items.length+h.items.length)+' · вне лимита: '+(f.skipped+h.skipped)+
+                ' · дубли: '+(f.duplicates+h.duplicates)+' · некорректные: '+(f.invalid+h.invalid)});
+            var tasks=f.items.map(function(item){return {item:item,group:'book'};}).concat(
+                h.items.map(function(item){return {item:item,group:'history'};}));
+            var labels={missing_identity:'недостаточно данных',cub_unverified:'CUB не проверен',
+                search_unavailable:'поиск недоступен / пуст',search_partial:'поиск неполный',no_exact_candidate:'нет точного кандидата',
+                ambiguous:'неоднозначно',id_conflict:'конфликт ID',already_present:'уже есть',review_required:'требуется подтверждение'};
+            function next(){
+                if(!guard())return;
+                if(!tasks.length)return finish();
+                var task=tasks.shift(),item=task.item;
+                function result(answer){
+                    if(!guard())return;
+                    var status=cubPreflightCore.inspectCandidate(item,answer,dump,task.group);
+                    rows.push({title:(task.group==='book'?'Закладки: ':'История: ')+item.title+
+                        (item.year?' ('+item.year+')':'')+' · '+(labels[status.status]||status.status)+
+                        (status.id?' · TMDB '+status.id:'')});
+                    next();
+                }
+                if(!item.kind||!item.year||!Lampa.Api||typeof Lampa.Api.search!=='function')return result(null);
+                var settled=false,t=setTimeout(function(){complete(null);},6000);
+                function complete(answer){if(settled)return;settled=true;clearTimeout(t);result(answer);}
+                try{Lampa.Api.search({query:encodeURIComponent(item.title)},complete);}catch(ignore){complete(null);}
+            }
+            next();
+        }
+    }
+
     function addSettings() {
         Lampa.SettingsApi.addComponent({
             component: 'rezka',
@@ -2627,6 +2827,9 @@
         });
 
         rezkaAddButtonSettings();
+        Lampa.SettingsApi.addParam({component:'rezka',param:{name:'rezka_cub_preflight',type:'button'},
+            field:{name:'CUB: диагностика импорта',description:'Проверить избранное, историю и совпадения. Без записи.'},
+            onChange:cubPreflightRun});
 
         Lampa.SettingsApi.addParam({
             component: 'rezka',
