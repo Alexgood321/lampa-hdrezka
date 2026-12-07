@@ -637,7 +637,10 @@
     }
     function rezkaWatchSave(item) {
         if (!item || item.cloudOwned || item.cloudReserved || !getBridge()) return;
-        rezkaWatchRequest('POST', item, function () {
+        var payload={url:item.url,title:item.title,poster:item.poster,season:item.season,
+            episode:item.episode,translator:item.translator,voice:item.voice,
+            position:item.position,duration:item.duration,status:item.status};
+        rezkaWatchRequest('POST', payload, function () {
             // New episodes should appear on the home shelf immediately.
             rezkaShelfCache = {};
         }, function (message) {
