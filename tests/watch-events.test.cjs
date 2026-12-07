@@ -5,7 +5,7 @@ const vm=require('node:vm');
 const fs=require('node:fs');
 const source=fs.readFileSync(require('node:path').resolve(__dirname,'../rezka.js'),'utf8')
   .replace('    bootstrap();\n})();',
-    '    window.__watch_tests={rezkaWatchLaunch,rezkaWatchInstall};\n    bootstrap();\n})();');
+    '    window.__watch_tests={rezkaWatchLaunch,rezkaWatchInstall,rezkaShadowMediaKey,rezkaShadowPrepare};\n    bootstrap();\n})();');
 function harness(){
   const watchers=[],video={currentTime:0,duration:3600};
   function bus(){
@@ -38,7 +38,7 @@ function harness(){
   const window={appready:false};
   vm.runInNewContext(source,{window,Lampa,console:{log(){}},Date:date,URL,
     XMLHttpRequest:XHR,setTimeout(){}},{timeout:5000});
-  return{launch:window.__watch_tests.rezkaWatchLaunch,
+  return{window, mediaKey:window.__watch_tests.rezkaShadowMediaKey,prepare:window.__watch_tests.rezkaShadowPrepare,launch:window.__watch_tests.rezkaWatchLaunch,
     install:window.__watch_tests.rezkaWatchInstall,
     playerEvents,videoEvents,watchers,video,clock:(next)=>{clock=next;}};
 }
@@ -68,4 +68,46 @@ test('Lampa built-in timeupdate writes progress and completed status',()=>{
   h.videoEvents.send('ended');
   assert.equal(h.watchers.at(-1).body.status,'completed');
   h.playerEvents.send('destroy');
+});
+
+test('full TMDB details omit media_type: recover series and movie type from trusted shape',()=>{
+  const h=harness();
+  assert.equal(h.mediaKey({id:42,source:'tmdb',first_air_date:'2020-01-01',number_of_seasons:1},null,true),'tmdb:tv:42');
+  assert.equal(h.mediaKey({id:43,source:'tmdb',release_date:'2020-01-01'},null,false),'tmdb:movie:43');
+  assert.equal(h.mediaKey({id:42,source:'tmdb',media_type:'series'},null,true),'tmdb:tv:42');
+  assert.equal(h.mediaKey({id:42,source:'tmdb',media_type:'tv'},null,true),'tmdb:tv:42');
+});
+test('full activity method and identity can supply absent card source and media_type',()=>{
+  const h=harness();
+  assert.equal(h.mediaKey({id:42},{source:'tmdb',id:42,method:'tv'},true),'tmdb:tv:42');
+  assert.equal(h.mediaKey({id:42,source:'tmdb'},{id:42,method:'tv'},true),'tmdb:tv:42');
+  assert.equal(h.mediaKey({id:42,source:'tmdb'},null,true),'');
+  assert.equal(h.mediaKey({id:42,name:'TV',first_air_date:'2020'},null,true),'');
+});
+test('wrong provider IDs, conflicting sources, media types and selected kinds are rejected',()=>{
+  const h=harness();
+  for(const [card,ctx,series] of [
+    [{id:42,source:'rezka',first_air_date:'2020'},null,true],
+    [{id:42,source:'kinopoisk'},{id:42,source:'tmdb',method:'tv'},true],
+    [{id:42,source:'tmdb'},{id:43,source:'tmdb',method:'tv'},true],
+    [{id:42,tmdb_id:43,source:'tmdb',media_type:'tv'},null,true],
+    [{id:42,source:'tmdb',media_type:'movie',first_air_date:'2020'},null,true],
+    [{id:42,source:'tmdb',first_air_date:'2020'},null,false],
+    [{id:42,source:'tmdb',media_type:'tv'},{id:42,source:'tmdb',method:'movie'},true],
+    [{id:42,source:'tmdb',media_type:'tv'},{id:42,source:'kinopoisk',method:'tv'},true]
+  ])assert.equal(h.mediaKey(card,ctx,series),'');
+});
+test('actual SHADOW envelope carries canonical candidate separately from provider IDs',()=>{
+  const h=harness();let captured=null;
+  h.window.LampaSyncPro={hdrezkaShadow:{version:1,prepare(e){captured=e;return 'one-time';}}};
+  const play={url:'https://example.invalid/stream'};
+  h.prepare({is_series:true,film_id:'93584'},{id:42,source:'tmdb',first_air_date:'2020'},
+    {id:'110',name:'Studio'},{id:'12',name:'1 сезон'},{episode_id:'98',name:'1 серия'},play,
+    {source:'tmdb',id:42,method:'tv'});
+  assert.equal(captured.media_key,'tmdb:tv:42');
+  assert.equal(captured.episode_key,'s1:e1');
+  assert.equal(captured.source_recipe.film_id,'93584');
+  assert.equal(captured.source_recipe.episode_id,'98');
+  assert.equal(play.__lsp_hdrezka_shadow_v1,'one-time');
+  assert.equal(h.watchers.length,0);
 });

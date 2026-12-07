@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.9',
+        version: '1.7.10',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -647,7 +647,48 @@
 
     // Optional, read-only diagnostics. Resolve the coordinator at launch, not
     // bootstrap, so missing/older/reloaded Sync Pro cannot break playback.
-    function rezkaShadowPrepare(info, movie, voice, season, episode, play) {
+    // Full TMDB detail responses omit media_type; the full activity has
+    // method/id/source. Use only consistent, explicitly TMDB-sourced evidence.
+    // This identifies the requested card, not the selected provider title.
+    function rezkaShadowMediaKey(movie, context, isSeries) {
+        movie = movie || {};
+        context = context || {};
+        function kind(value) {
+            var v = String(value || '').toLowerCase();
+            return v === 'series' ? 'tv' : v;
+        }
+        function tmdb(source) {
+            return /^(tmdb|themoviedb)$/.test(String(source || '').toLowerCase());
+        }
+        var cardId = String(movie.id == null ? '' : movie.id);
+        var explicit = String(movie.tmdb_id == null ? '' : movie.tmdb_id);
+        var contextId = String(context.id == null ? '' : context.id);
+        var source = String(movie.source || '').toLowerCase();
+        var contextSource = String(context.source || '').toLowerCase();
+        var id = explicit || cardId;
+        if (!/^[1-9]\d{0,11}$/.test(id)) return '';
+        if (explicit && cardId && explicit !== cardId) return '';
+        var bound = contextId === id && tmdb(contextSource);
+        if (source ? !tmdb(source) : !bound) return '';
+        if (contextId && contextId !== id) return '';
+        if (contextSource && !tmdb(contextSource)) return '';
+        var types = [];
+        var fields = [kind(movie.media_type), kind(movie.type)];
+        if (bound || (contextId === id && tmdb(source))) fields.push(kind(context.method));
+        fields.forEach(function (k) {
+            if (k === 'tv' || k === 'movie') types.push(k);
+        });
+        // TMDB detail responses carry first_air_date/number_of_seasons for TV,
+        // release_date for movies. Do not infer type from a bare title or ID.
+        if (movie.first_air_date || typeof movie.number_of_seasons === 'number' ||
+            Array.isArray(movie.seasons)) types.push('tv');
+        if (movie.release_date) types.push('movie');
+        var expected = isSeries ? 'tv' : 'movie';
+        if (!types.length || types.some(function(k){return k !== expected;})) return '';
+        return 'tmdb:' + expected + ':' + id;
+    }
+
+    function rezkaShadowPrepare(info, movie, voice, season, episode, play, context) {
         try {
             var sync = window.LampaSyncPro;
             var api = sync && sync.hdrezkaShadow;
@@ -662,15 +703,7 @@
                 var n = Number(match[1] || match[2]);
                 return kind === 'episode' && n < 1 ? '' : String(n);
             }
-            var source = String(movie && movie.source || '').toLowerCase();
-            var kind = String(movie && (movie.media_type || movie.type) || '').toLowerCase();
-            var tmdb = id(movie && (movie.tmdb_id || movie.id));
-            // Never infer identity from a name, provider ID, search order, or
-            // unchecked generic card ID. Even this canonical ID is a candidate.
-            var media = /^(tmdb|themoviedb)$/.test(source) &&
-                /^[1-9]\d{0,11}$/.test(tmdb) &&
-                kind === (info.is_series ? 'tv' : 'movie') ?
-                'tmdb:' + kind + ':' + tmdb : '';
+            var media = rezkaShadowMediaKey(movie, context, info.is_series);
             var sn = numberLabel(season && season.name, 'season');
             var en = numberLabel(episode && episode.name, 'episode');
             var ep = info.is_series ? (sn !== '' && en !== '' ? 's'+sn+':e'+en : '') : 'movie';
@@ -965,7 +998,7 @@
                             };
                             rezkaShadowPrepare(info, object.movie || {}, voice,
                                 info.is_series ? season : null,
-                                info.is_series ? ep : null, play);
+                                info.is_series ? ep : null, play, object.rezka_shadow_card);
                             Lampa.Player.play(play);
                             Lampa.Player.playlist([{
                                 url: data.file,
@@ -1108,12 +1141,13 @@
         }
     }
 
-    function openRezka(movie) {
+    function openRezka(movie, fullContext) {
         Lampa.Activity.push({
             url: '',
             title: 'HDREZKA - ' + (movie.title || movie.name || ''),
             component: 'rezka_online',
             movie: movie,
+            rezka_shadow_card: fullContext ? {id:fullContext.id,source:fullContext.source,method:fullContext.method} : null,
             page: 1
         });
     }
@@ -1224,7 +1258,7 @@
                     var label = rezkaHDIcon(false) + '<span>HDREZKA</span>';
                     cardBtn = $('<div class="full-start__button selector view--rezka">' +
                         label + '</div>');
-                    cardBtn.on('hover:enter', function () { openRezka(movie); });
+                    cardBtn.on('hover:enter', function () { openRezka(movie, e.object); });
                 }
                 var play = btnContainer.find('.button--play').first();
                 if (play.length) play.after(cardBtn);
@@ -1239,7 +1273,7 @@
                     var sourceIcon = rezkaHDIcon(true);
                     sourceBtn = $('<div class="full-start__button selector view--rezka-source">' +
                         sourceIcon + '<span>HDREZKA</span></div>');
-                    sourceBtn.on('hover:enter', function () { openRezka(movie); });
+                    sourceBtn.on('hover:enter', function () { openRezka(movie, e.object); });
                 }
                 rezkaPlaceSource(sourceContainer, sourceBtn);
                 sourceBtn.toggleClass('hide', !rezkaButtonEnabled(STORAGE.sourceButton));
