@@ -37,15 +37,32 @@ function parseCubDump(raw) {
         shape.secuses=type(raw.secuses);
         if(!Array.isArray(raw.bookmarks))return fail('bookmarks_not_array');
         shape.count=raw.bookmarks.length;
+        if(raw.secuses===false||raw.success===false)return fail('server_rejected');
         if(raw.bookmarks.length>10000)return fail('too_many_bookmarks');
         var version=raw.version;
         if(typeof version==='string'&&/^(0|[1-9]\d{0,15})$/.test(version))version=Number(version);
         if(!Number.isSafeInteger(version)||version<0)return fail('invalid_version');
-        var entries=[],invalid=0;
+        var entries=[],invalid=0,opaque=0,opaqueAliases=[];
         for(var i=0;i<raw.bookmarks.length;i++){
             var row=raw.bookmarks[i];
-            if(!row||typeof row.type!=='string'||!(/^[1-9]\d{0,11}$/.test(String(row.card_id)))){
-                invalid++;
+            if(!row||typeof row.type!=='string'||!row.type||!(/^[1-9]\d{0,11}$/.test(String(row.card_id)))||
+                (typeof row.card_id!=='string'&&typeof row.card_id!=='number')){
+                // The native CUB client also accepts non-TMDB identities. Do not
+                // interpret them as missing records, or discard the whole diagnostic.
+                if(row&&typeof row.type==='string'&&row.type&&typeof row.card_id==='string'&&
+                    row.card_id.length>0&&row.card_id.length<=256){
+                    opaque++;
+                    // Native Favorite/Bookmarks comparisons can coerce numeric aliases.
+                    // Also fence an embedded numeric card.id if present.
+                    var data=row.data;
+                    if(typeof data==='string'){try{data=JSON.parse(data);}catch(ignore){data=null;}}
+                    [row.card_id,data&&data.id].forEach(function(value){
+                        if((typeof value==='number'||typeof value==='string')&&String(value).trim()){
+                            var n=Number(value);
+                            if(Number.isSafeInteger(n)&&n>0&&n<=999999999999)opaqueAliases.push(String(n));
+                        }
+                    });
+                }else invalid++;
                 if(!shape.row){
                     shape.row=type(row);
                     shape.rowType=type(row&&row.type);
@@ -62,14 +79,15 @@ function parseCubDump(raw) {
                 (card.source==='tmdb'||card.source==='cub');
             entries.push({type:row.type,id:String(row.card_id),kind:valid?kind:''});
         }
-        shape.invalid=invalid;
-        if(invalid)return fail('invalid_bookmark');
+        shape.invalid=invalid;shape.opaque=opaque;
+        if(invalid||opaque)return {ok:false,partial:true,reason:invalid?'invalid_bookmark':'opaque_card_id',
+            version:version,entries:entries,opaqueAliases:opaqueAliases,shape:shape};
         return {ok:true,version:version,entries:entries,shape:shape};
     }catch(ignore){return fail('invalid_dump');}
 }
 function inspectCandidate(item,answer,dump,group) {
     if(!item||!item.kind||!item.year||!normTitle(item.title))return {status:'missing_identity'};
-    if(!dump||!dump.ok||['book','history'].indexOf(group)<0)return {status:'cub_unverified'};
+    if(!dump||(!dump.ok&&!dump.partial)||!Array.isArray(dump.entries)||['book','history'].indexOf(group)<0)return {status:'cub_unverified'};
     if(!answer||!answer[item.kind]||!Array.isArray(answer[item.kind].results))return {status:'search_unavailable'};
     var source=answer[item.kind],candidates=[],seen=Object.create(null),wanted=normTitle(item.title);
     if(Number(source.total_pages)>1)return {status:'search_partial'};
@@ -87,9 +105,9 @@ function inspectCandidate(item,answer,dump,group) {
     if(!candidates.length)return {status:'no_exact_candidate'};
     if(candidates.length!==1)return {status:'ambiguous'};
     var match=candidates[0],existing=dump.entries.filter(function(e){return e.id===match.id;});
-    if(existing.some(function(e){return e.kind!==match.kind;}))return {status:'id_conflict',id:match.id};
+    if((dump.opaqueAliases||[]).indexOf(match.id)>=0||existing.some(function(e){return e.kind!==match.kind;}))return {status:'id_conflict',id:match.id};
     if(existing.some(function(e){return e.type===group;}))return {status:'already_present',id:match.id};
-    return {status:'review_required',id:match.id};
+    return {status:dump.partial?'review_required_partial':'review_required',id:match.id};
 }
 function sampleItems(rows,domain,limit) {
     var seen=Object.create(null),items=[],invalid=0,duplicates=0,skipped=0;
