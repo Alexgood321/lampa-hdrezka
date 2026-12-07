@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.11-pilot',
+        version: '1.7.12-pilot',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -636,7 +636,7 @@
         }, error);
     }
     function rezkaWatchSave(item) {
-        if (!getBridge()) return;
+        if (!item || item.cloudOwned || item.cloudReserved || !getBridge()) return;
         rezkaWatchRequest('POST', item, function () {
             // New episodes should appear on the home shelf immediately.
             rezkaShelfCache = {};
@@ -720,13 +720,19 @@
         } catch (ignore) { /* Diagnostics must never interrupt playback. */ }
     }
 
-    function rezkaWatchLaunch(info, movie, voice, season, episode, stream) {
+    function rezkaWatchLaunch(info, movie, voice, season, episode, stream, marker) {
         if (!getBridge()) return;
         var title = String(movie && (movie.title || movie.name) || '').trim();
         if (!title) return;
         var url = rezkaSiteURL(info.page_url);
         if (!url) return;
+        var reserved=false;
+        try {
+            var api=window.LampaSyncPro&&window.LampaSyncPro.hdrezkaShadow;
+            reserved=!!(marker&&api&&api.version===1&&typeof api.reserveNative==='function'&&api.reserveNative(marker));
+        }catch(ignore){}
         rezkaWatchActive = {
+            cloudMarker:marker||'',cloudReserved:reserved,cloudOwned:false,
             url: url, title: title,
             poster: movie.rezka_poster || '',
             season: season ? String(season.id) : '',
@@ -740,12 +746,32 @@
         };
         rezkaWatchSave(rezkaWatchActive);
     }
+    function rezkaWatchResolveOwner(current,data,native) {
+        if(!current.cloudReserved)return;
+        var owner=false;
+        try{
+            var api=window.LampaSyncPro&&window.LampaSyncPro.hdrezkaShadow;
+            owner=!!(native&&data&&data.__lsp_hdrezka_shadow_v1===current.cloudMarker&&api&&
+                api.version===1&&typeof api.claimNative==='function'&&api.claimNative(current.cloudMarker));
+        }catch(ignore){}
+        current.cloudReserved=false;current.cloudOwned=owner;
+        if(!owner)rezkaWatchSave(current);
+    }
     function rezkaWatchInstall() {
         if (!Lampa.Player || !Lampa.Player.listener || !Lampa.Player.listener.follow) return;
+        Lampa.Player.listener.follow('external',function(data){
+            var current=rezkaWatchActive;
+            if(!current||!current.cloudReserved||!data||data.__lsp_hdrezka_shadow_v1!==current.cloudMarker)return;
+            rezkaWatchResolveOwner(current,data,false);
+        });
         Lampa.Player.listener.follow('start', function (data) {
             var current = rezkaWatchActive;
             if (!current || Date.now() - current.startedAt > 120000) return;
             if (data && data.url && current.stream && data.url !== current.stream) return;
+            if(current.cloudReserved){
+                if(!data||data.__lsp_hdrezka_shadow_v1!==current.cloudMarker)return;
+                rezkaWatchResolveOwner(current,data,true);
+            }
             if (!Lampa.PlayerVideo || !Lampa.PlayerVideo.listener ||
                 !Lampa.PlayerVideo.listener.follow) return;
             var events = Lampa.PlayerVideo.listener;
@@ -991,9 +1017,6 @@
                             if(object.rezka_cloud_resume)watchMovie=Object.assign({},watchMovie,{
                                 rezka_resume_position:rezkaCloudResumePosition(state.cloudResume,info,voice,season,ep)
                             });
-                            rezkaWatchLaunch(info, watchMovie, voice,
-                                info.is_series ? season : null,
-                                info.is_series ? ep : null, data.file);
                             var play = {
                                 url: data.file,
                                 title: object.movie.title || object.movie.name || '',
@@ -1003,6 +1026,9 @@
                             rezkaShadowPrepare(info, object.movie || {}, voice,
                                 info.is_series ? season : null,
                                 info.is_series ? ep : null, play, object.rezka_shadow_card);
+                            rezkaWatchLaunch(info, watchMovie, voice,
+                                info.is_series ? season : null,
+                                info.is_series ? ep : null, data.file,play.__lsp_hdrezka_shadow_v1);
                             Lampa.Player.play(play);
                             Lampa.Player.playlist([{
                                 url: data.file,
