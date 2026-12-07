@@ -147,3 +147,27 @@ test('cloud movie resume requires zero season and episode provider IDs and exact
   assert.equal(h.resumePosition(x,i,i.voice[1],null,null),120);
   assert.equal(h.resumePosition(x,i,i.voice[0],null,null),0);
 });
+
+test('native reservation suppresses every legacy progress write only after actual claim',()=>{
+ const h=harness();h.install();let claimed=0;
+ h.window.LampaSyncPro={hdrezkaShadow:{version:1,reserveNative:m=>m==='marker',claimNative:m=>{claimed++;return m==='marker';}}};
+ h.launch({page_url:'https://flymaterez.net/series/drama/111-lucky.html'},{title:'Test',rezka_resume_position:129},
+   {id:'40',name:'Studio'},{id:'1'},{episode_id:'3'},'https://cdn.example/movie.mp4','marker');
+ assert.equal(h.watchers.length,0);
+ h.playerEvents.send('start',{url:'https://cdn.example/movie.mp4',__lsp_hdrezka_shadow_v1:'marker'});
+ h.videoEvents.send('canplay');assert.equal(h.video.currentTime,129);
+ h.clock(1022000);h.videoEvents.send('timeupdate',{current:150,duration:3600});
+ h.videoEvents.send('pause');h.videoEvents.send('ended');h.playerEvents.send('destroy');
+ assert.equal(claimed,1);assert.equal(h.watchers.length,0);
+});
+test('external handoff or rejected claim resumes original Netlify mode without leaking session marker',()=>{
+ for(const native of [true,false]){
+  const h=harness();h.install();h.window.LampaSyncPro={hdrezkaShadow:{version:1,reserveNative:()=>true,claimNative:()=>false}};
+  h.launch({page_url:'https://flymaterez.net/series/drama/111-lucky.html'},{title:'Test'},
+    {id:'40',name:'Studio'},{id:'1'},{episode_id:'3'},'https://cdn.example/movie.mp4','marker');
+  assert.equal(h.watchers.length,0);
+  h.playerEvents.send(native?'start':'external',{url:'https://cdn.example/movie.mp4',__lsp_hdrezka_shadow_v1:'marker'});
+  assert.equal(h.watchers.length,1);assert.equal(h.watchers[0].body.status,'started');
+  assert.equal('cloudMarker' in h.watchers[0].body,false);assert.equal('stream' in h.watchers[0].body,false);
+ }
+});
