@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.10',
+        version: '1.7.12',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -636,8 +636,11 @@
         }, error);
     }
     function rezkaWatchSave(item) {
-        if (!getBridge()) return;
-        rezkaWatchRequest('POST', item, function () {
+        if (!item || item.cloudOwned || item.cloudReserved || !getBridge()) return;
+        var payload={url:item.url,title:item.title,poster:item.poster,season:item.season,
+            episode:item.episode,translator:item.translator,voice:item.voice,
+            position:item.position,duration:item.duration,status:item.status};
+        rezkaWatchRequest('POST', payload, function () {
             // New episodes should appear on the home shelf immediately.
             rezkaShelfCache = {};
         }, function (message) {
@@ -720,13 +723,19 @@
         } catch (ignore) { /* Diagnostics must never interrupt playback. */ }
     }
 
-    function rezkaWatchLaunch(info, movie, voice, season, episode, stream) {
+    function rezkaWatchLaunch(info, movie, voice, season, episode, stream, marker) {
         if (!getBridge()) return;
         var title = String(movie && (movie.title || movie.name) || '').trim();
         if (!title) return;
         var url = rezkaSiteURL(info.page_url);
         if (!url) return;
+        var reserved=false;
+        try {
+            var api=window.LampaSyncPro&&window.LampaSyncPro.hdrezkaShadow;
+            reserved=!!(marker&&api&&api.version===1&&typeof api.reserveNative==='function'&&api.reserveNative(marker));
+        }catch(ignore){}
         rezkaWatchActive = {
+            cloudMarker:marker||'',cloudReserved:reserved,cloudOwned:false,
             url: url, title: title,
             poster: movie.rezka_poster || '',
             season: season ? String(season.id) : '',
@@ -740,12 +749,36 @@
         };
         rezkaWatchSave(rezkaWatchActive);
     }
+    function rezkaWatchResolveOwner(current,data,native) {
+        if(!current.cloudReserved)return;
+        var owner=false;
+        try{
+            var api=window.LampaSyncPro&&window.LampaSyncPro.hdrezkaShadow;
+            owner=!!(native&&data&&data.__lsp_hdrezka_shadow_v1===current.cloudMarker&&api&&
+                api.version===1&&typeof api.claimNative==='function'&&api.claimNative(current.cloudMarker));
+        }catch(ignore){}
+        current.cloudReserved=false;current.cloudOwned=owner;
+        if(!owner)rezkaWatchSave(current);
+    }
     function rezkaWatchInstall() {
         if (!Lampa.Player || !Lampa.Player.listener || !Lampa.Player.listener.follow) return;
+        Lampa.Player.listener.follow('external',function(data){
+            data=data&&data.data||data;
+            var current=rezkaWatchActive;
+            if(!current||!current.cloudReserved||!data||data.__lsp_hdrezka_shadow_v1!==current.cloudMarker)return;
+            rezkaWatchResolveOwner(current,data,false);
+        });
         Lampa.Player.listener.follow('start', function (data) {
+            data=data&&data.data||data;
             var current = rezkaWatchActive;
             if (!current || Date.now() - current.startedAt > 120000) return;
-            if (data && data.url && current.stream && data.url !== current.stream) return;
+            var markerMatches=!!(current.cloudMarker&&data&&data.__lsp_hdrezka_shadow_v1===current.cloudMarker);
+            if(data&&data.__lsp_hdrezka_shadow_v1&&current.cloudMarker&&!markerMatches)return;
+            if(!markerMatches&&data&&data.url&&current.stream&&data.url!==current.stream)return;
+            if(current.cloudReserved){
+                if(!data||data.__lsp_hdrezka_shadow_v1!==current.cloudMarker)return;
+                rezkaWatchResolveOwner(current,data,true);
+            }
             if (!Lampa.PlayerVideo || !Lampa.PlayerVideo.listener ||
                 !Lampa.PlayerVideo.listener.follow) return;
             var events = Lampa.PlayerVideo.listener;
@@ -987,9 +1020,10 @@
                         info.is_series ? ep : null,
                         function (data) {
                             Lampa.Modal.close();
-                            rezkaWatchLaunch(info, object.movie || {}, voice,
-                                info.is_series ? season : null,
-                                info.is_series ? ep : null, data.file);
+                            var watchMovie=object.movie || {};
+                            if(object.rezka_cloud_resume)watchMovie=Object.assign({},watchMovie,{
+                                rezka_resume_position:rezkaCloudResumePosition(state.cloudResume,info,voice,season,ep)
+                            });
                             var play = {
                                 url: data.file,
                                 title: object.movie.title || object.movie.name || '',
@@ -999,6 +1033,9 @@
                             rezkaShadowPrepare(info, object.movie || {}, voice,
                                 info.is_series ? season : null,
                                 info.is_series ? ep : null, play, object.rezka_shadow_card);
+                            rezkaWatchLaunch(info, watchMovie, voice,
+                                info.is_series ? season : null,
+                                info.is_series ? ep : null, data.file,play.__lsp_hdrezka_shadow_v1);
                             Lampa.Player.play(play);
                             Lampa.Player.playlist([{
                                 url: data.file,
@@ -1042,6 +1079,7 @@
                 if (type !== 'filter' || !a || !a.stype || !b || typeof b.index !== 'number') return;
                 state.choice[a.stype] = b.index;
                 state.userTouched = true;
+                if (object.rezka_cloud_resume) state.cloudResume=null;
                 if (a.stype === 'season') {
                     object.movie.rezka_resume_episode = '';
                     object.movie.rezka_resume_position = 0;
@@ -1069,7 +1107,23 @@
                         return String(v.id) === String(info.default_voice_id);
                     });
                     state.choice.voice = defaultIndex >= 0 ? defaultIndex : 0;
-                    if (movie.rezka_resume_episode || movie.rezka_resume_translator ||
+                    if (object.rezka_cloud_resume) {
+                        var selected=rezkaCloudResumeSelection(info, object.rezka_cloud_resume);
+                        if (!selected) {
+                            self.activity.loader(false);
+                            showError('Облачное продолжение HDRezka: источник, серия или озвучка не совпадают');
+                            self.activity.toggle();
+                            return;
+                        }
+                        state.cloudResume=selected;
+                        state.choice.voice=selected.voiceIndex;
+                        state.choice.season=selected.seasonIndex;
+                        // Copy the card before modifying resume presentation.
+                        movie=object.movie=Object.assign({},movie,{
+                            rezka_resume_episode:selected.episode,rezka_resume_season:selected.season,
+                            rezka_resume_translator:selected.translator,rezka_resume_position:0
+                        });
+                    } else if (movie.rezka_resume_episode || movie.rezka_resume_translator ||
                         movie.rezka_resume_voice) {
                         rezkaApplyResume(info, {
                             season: movie.rezka_resume_season,
@@ -1091,7 +1145,7 @@
 
                     // Also restore selection when title was opened through a
                     // normal Lampa card instead of the HDRezka history screen.
-                    if (getBridge()) {
+                    if (getBridge() && !object.rezka_cloud_resume) {
                         rezkaWatchRead(function (records) {
                             if (onlineDestroyed || state.userTouched) return;
                             var page = rezkaSiteURL(info.page_url);
@@ -1141,13 +1195,69 @@
         }
     }
 
-    function openRezka(movie, fullContext) {
+    // Cloud resume is a request to select an exact provider tuple, never
+    // permission to auto-play or to seek a different episode/translation.
+    function rezkaCloudResumeSelection(info, rec) {
+        if (!info || !rec || rec.source_kind !== 'hdrezka' || !rec.source_recipe ||
+            !/^tmdb:(?:tv|movie):[1-9]\d{0,11}$/.test(String(rec.media_key || ''))) return null;
+        var r = rec.source_recipe;
+        var keys = ['film_id','season_id','episode_id','translator_id','voice_label'];
+        if (Object.keys(r).length !== keys.length || keys.some(function(k){
+            return !Object.prototype.hasOwnProperty.call(r,k);
+        })) return null;
+        if (!/^[1-9]\d{0,11}$/.test(r.film_id) ||
+            !/^(?:0|[1-9]\d{0,11})$/.test(r.season_id) ||
+            !/^(?:0|[1-9]\d{0,11})$/.test(r.episode_id) ||
+            !/^(?:0|[1-9]\d{0,11})$/.test(r.translator_id) ||
+            typeof r.voice_label !== 'string' || r.voice_label.length > 100 ||
+            String(info.film_id) !== r.film_id ||
+            rec.source_key !== ['hdrezka',r.film_id,r.season_id,r.episode_id,r.translator_id].join(':') ||
+            rec.watched_state !== 'in_progress') return null;
+        var isSeries = rec.media_key.indexOf('tmdb:tv:') === 0;
+        if (isSeries !== !!info.is_series) return null;
+        var voices = (info.voice || []).filter(function(v){return String(v.id) === r.translator_id;});
+        if (voices.length !== 1) return null;
+        var seasonIndex=0;
+        if (isSeries) {
+            var match=String(rec.episode_key || '').match(/^s(0|[1-9]\d{0,2}):e([1-9]\d{0,3})$/);
+            if (!match) return null;
+            var seasons=(info.season || []).filter(function(v){return String(v.id)===r.season_id;});
+            var episodes=(info.episode || []).filter(function(v){
+                return String(v.season_id)===r.season_id && String(v.episode_id)===r.episode_id;
+            });
+            if (seasons.length!==1 || episodes.length!==1) return null;
+            function label(value, kind) {
+                var m=String(value || '').trim().match(kind==='season'?
+                    /^(?:сезон\s+(\d{1,3})|(\d{1,3})\s+сезон)$/i:
+                    /^(?:серия\s+(\d{1,4})|(\d{1,4})\s+серия)$/i);
+                return m ? Number(m[1] || m[2]) : -1;
+            }
+            if(label(seasons[0].name,'season')!==Number(match[1]) ||
+               label(episodes[0].name,'episode')!==Number(match[2])) return null;
+            seasonIndex=info.season.indexOf(seasons[0]);
+        } else if(rec.episode_key!=='movie' || r.season_id!=='0' || r.episode_id!=='0') return null;
+        var p=rec.position_seconds,d=rec.duration_seconds;
+        if(!Number.isInteger(p)||!Number.isInteger(d)||p<0||d<0||p>86400||d>86400||
+            (p>0&&(!d||p>d+30))) return null;
+        return {film:r.film_id,season:r.season_id,episode:r.episode_id,translator:r.translator_id,
+            voiceIndex:info.voice.indexOf(voices[0]),seasonIndex:seasonIndex,position:p};
+    }
+    function rezkaCloudResumePosition(selection,info,voice,season,episode) {
+        if(!selection || String(info.film_id)!==selection.film ||
+           String(voice && voice.id)!==selection.translator ||
+           String(info.is_series ? season && season.id : '0')!==selection.season ||
+           String(info.is_series ? episode && episode.episode_id : '0')!==selection.episode) return 0;
+        return selection.position;
+    }
+
+    function openRezka(movie, fullContext, cloudResume) {
         Lampa.Activity.push({
             url: '',
             title: 'HDREZKA - ' + (movie.title || movie.name || ''),
             component: 'rezka_online',
             movie: movie,
             rezka_shadow_card: fullContext ? {id:fullContext.id,source:fullContext.source,method:fullContext.method} : null,
+            rezka_cloud_resume: cloudResume || null,
             page: 1
         });
     }
@@ -2701,6 +2811,14 @@
             ensureDefaults();
             registerManifest();
             registerComponent();
+            window.LampaHDRezkaResume={version:1,open:function(card,rec,context){
+                // Coordinator supplies a checked record. Page identity is
+                // independently rechecked after loading; never auto-start.
+                if(!card||!rec||rezkaShadowMediaKey(card,context,
+                    String(rec.media_key||'').indexOf('tmdb:tv:')===0)!==rec.media_key)return false;
+                openRezka(Object.assign({},card),context,rec);
+                return true;
+            }};
             rezkaFavoritesRegister();
             rezkaShelvesRegister();
             addSettings();

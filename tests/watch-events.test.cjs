@@ -5,7 +5,7 @@ const vm=require('node:vm');
 const fs=require('node:fs');
 const source=fs.readFileSync(require('node:path').resolve(__dirname,'../rezka.js'),'utf8')
   .replace('    bootstrap();\n})();',
-    '    window.__watch_tests={rezkaWatchLaunch,rezkaWatchInstall,rezkaShadowMediaKey,rezkaShadowPrepare};\n    bootstrap();\n})();');
+    '    window.__watch_tests={rezkaWatchLaunch,rezkaWatchInstall,rezkaShadowMediaKey,rezkaShadowPrepare,rezkaCloudResumeSelection,rezkaCloudResumePosition};\n    bootstrap();\n})();');
 function harness(){
   const watchers=[],video={currentTime:0,duration:3600};
   function bus(){
@@ -38,7 +38,7 @@ function harness(){
   const window={appready:false};
   vm.runInNewContext(source,{window,Lampa,console:{log(){}},Date:date,URL,
     XMLHttpRequest:XHR,setTimeout(){}},{timeout:5000});
-  return{window, mediaKey:window.__watch_tests.rezkaShadowMediaKey,prepare:window.__watch_tests.rezkaShadowPrepare,launch:window.__watch_tests.rezkaWatchLaunch,
+  return{window,selectResume:window.__watch_tests.rezkaCloudResumeSelection,resumePosition:window.__watch_tests.rezkaCloudResumePosition, mediaKey:window.__watch_tests.rezkaShadowMediaKey,prepare:window.__watch_tests.rezkaShadowPrepare,launch:window.__watch_tests.rezkaWatchLaunch,
     install:window.__watch_tests.rezkaWatchInstall,
     playerEvents,videoEvents,watchers,video,clock:(next)=>{clock=next;}};
 }
@@ -110,4 +110,74 @@ test('actual SHADOW envelope carries canonical candidate separately from provide
   assert.equal(captured.source_recipe.episode_id,'98');
   assert.equal(play.__lsp_hdrezka_shadow_v1,'one-time');
   assert.equal(h.watchers.length,0);
+});
+
+function cloudFixture(){
+  const info={film_id:'100',is_series:true,voice:[{id:'4',name:'A'},{id:'5',name:'B'}],
+    season:[{id:'13',name:'2 сезон'}],episode:[{season_id:'13',episode_id:'82',name:'3 серия'},
+      {season_id:'13',episode_id:'83',name:'4 серия'}]};
+  const rec={media_key:'tmdb:tv:999',episode_key:'s2:e3',source_kind:'hdrezka',
+    source_key:'hdrezka:100:13:82:5',source_recipe:{film_id:'100',season_id:'13',episode_id:'82',
+      translator_id:'5',voice_label:'B'},watched_state:'in_progress',position_seconds:120,duration_seconds:1000};
+  return {info,rec};
+}
+test('cloud selection verifies provider tuple and canonical labels, never seeks a different episode or voice',()=>{
+  const h=harness(),{info,rec}=cloudFixture(),selected=h.selectResume(info,rec);
+  assert.equal(selected.voiceIndex,1);assert.equal(selected.seasonIndex,0);
+  assert.equal(h.resumePosition(selected,info,info.voice[1],info.season[0],info.episode[0]),120);
+  assert.equal(h.resumePosition(selected,info,info.voice[0],info.season[0],info.episode[0]),0);
+  assert.equal(h.resumePosition(selected,info,info.voice[1],info.season[0],info.episode[1]),0);
+  assert.equal(h.resumePosition(null,info,info.voice[1],info.season[0],info.episode[0]),0);
+});
+test('cloud resume rejects wrong film, missing or duplicate translation, wrong numbering, reset and inconsistent source key',()=>{
+  const h=harness(),{info,rec}=cloudFixture();
+  for(const [i,r] of [[{...info,film_id:'101'},rec],[{...info,voice:[info.voice[0]]},rec],
+    [{...info,voice:[...info.voice,info.voice[1]]},rec],[{...info,episode:[{...info.episode[0],name:'5 серия'}]},rec],
+    [info,{...rec,watched_state:'reset'}],[info,{...rec,watched_state:'completed'}],
+    [info,{...rec,source_key:'hdrezka:100:13:82:4'}],[info,{...rec,position_seconds:5000}],
+    [info,{...rec,source_recipe:{...rec.source_recipe,url:'https://invalid.example'}}]])
+    assert.equal(h.selectResume(i,r),null);
+});
+test('cloud movie resume requires zero season and episode provider IDs and exact voice',()=>{
+  const h=harness(),{info,rec}=cloudFixture();
+  const i={...info,is_series:false,season:[],episode:[]};
+  const r={...rec,media_key:'tmdb:movie:999',episode_key:'movie',
+    source_recipe:{...rec.source_recipe,season_id:'0',episode_id:'0'},source_key:'hdrezka:100:0:0:5'};
+  const x=h.selectResume(i,r);assert.equal(x.position,120);
+  assert.equal(h.resumePosition(x,i,i.voice[1],null,null),120);
+  assert.equal(h.resumePosition(x,i,i.voice[0],null,null),0);
+});
+
+test('native reservation suppresses every legacy progress write only after actual claim',()=>{
+ const h=harness();h.install();let claimed=0;
+ h.window.LampaSyncPro={hdrezkaShadow:{version:1,reserveNative:m=>m==='marker',claimNative:m=>{claimed++;return m==='marker';}}};
+ h.launch({page_url:'https://flymaterez.net/series/drama/111-lucky.html'},{title:'Test',rezka_resume_position:129},
+   {id:'40',name:'Studio'},{id:'1'},{episode_id:'3'},'https://cdn.example/movie.mp4','marker');
+ assert.equal(h.watchers.length,0);
+ h.playerEvents.send('start',{url:'https://cdn.example/movie.mp4',__lsp_hdrezka_shadow_v1:'marker'});
+ h.videoEvents.send('canplay');assert.equal(h.video.currentTime,129);
+ h.clock(1022000);h.videoEvents.send('timeupdate',{current:150,duration:3600});
+ h.videoEvents.send('pause');h.videoEvents.send('ended');h.playerEvents.send('destroy');
+ assert.equal(claimed,1);assert.equal(h.watchers.length,0);
+});
+test('external handoff or rejected claim resumes original Netlify mode without leaking session marker',()=>{
+ for(const native of [true,false]){
+  const h=harness();h.install();h.window.LampaSyncPro={hdrezkaShadow:{version:1,reserveNative:()=>true,claimNative:()=>false}};
+  h.launch({page_url:'https://flymaterez.net/series/drama/111-lucky.html'},{title:'Test'},
+    {id:'40',name:'Studio'},{id:'1'},{episode_id:'3'},'https://cdn.example/movie.mp4','marker');
+  assert.equal(h.watchers.length,0);
+  h.playerEvents.send(native?'start':'external',{url:'https://cdn.example/movie.mp4',__lsp_hdrezka_shadow_v1:'marker'});
+  assert.equal(h.watchers.length,1);assert.equal(h.watchers[0].body.status,'started');
+  assert.equal('cloudMarker' in h.watchers[0].body,false);assert.equal('stream' in h.watchers[0].body,false);
+ }
+});
+
+test('native claim uses exact marker across quality URL rewrite and wrapped start payload',()=>{
+ const h=harness();h.install();let claimed=0;
+ h.window.LampaSyncPro={hdrezkaShadow:{version:1,reserveNative:()=>true,claimNative:m=>{claimed++;return m==='marker';}}};
+ h.launch({page_url:'https://flymaterez.net/series/drama/111-lucky.html'},{title:'Test'},
+   {id:'40',name:'Studio'},{id:'1'},{episode_id:'3'},'https://cdn.example/movie.mp4','marker');
+ h.playerEvents.send('start',{data:{url:'https://cdn.example/another-quality.mp4',__lsp_hdrezka_shadow_v1:'marker'}});
+ h.clock(1022000);h.videoEvents.send('timeupdate',{current:150,duration:3600});h.playerEvents.send('destroy');
+ assert.equal(claimed,1);assert.equal(h.watchers.length,0);
 });
