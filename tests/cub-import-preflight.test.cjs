@@ -117,9 +117,32 @@ test('CUB numeric string version and BOM are supported; unsafe revisions stay bl
 test('structural diagnostics never expose response values and malformed rows block entire dump',()=>{
  const d=core.parseCubDump({version:'7',bookmarks:[{type:'book',card_id:123,data:tv},
   {type:'book',card_id:'private-user-data',data:'private-token'}],token:'secret-token'});
- assert.equal(d.ok,false);assert.equal(d.reason,'invalid_bookmark');assert.equal(d.shape.count,2);
- assert.equal(d.shape.invalid,1);assert.equal(d.shape.rowCardId,'string');
- assert.equal(d.entries,undefined);assert.doesNotMatch(JSON.stringify(d),/private-|secret-token/);
+ assert.equal(d.ok,false);assert.equal(d.reason,'opaque_card_id');assert.equal(d.shape.count,2);
+ assert.equal(d.partial,true);assert.equal(d.shape.invalid,0);assert.equal(d.shape.opaque,1);assert.equal(d.shape.rowCardId,'string');
+ assert.equal(d.entries.length,1);assert.doesNotMatch(JSON.stringify(d),/private-|secret-token/);
  assert.equal(core.parseCubDump('<html>secret-token</html>').reason,'invalid_json');
  assert.equal(core.parseCubDump({data:{bookmarks:[]}}).reason,'bookmarks_not_array');
+});
+
+test('472-row mixed CUB response permits read-only review but never marks a partial dump verified',()=>{
+ const rows=Array.from({length:471},(_,i)=>({type:'book',card_id:String(2000+i),data:{...tv,id:2000+i}}));
+ rows.push({type:'book',card_id:'external:opaque',data:'private-token'});
+ const d=core.parseCubDump({secuses:true,version:7,bookmarks:rows});
+ assert.equal(d.ok,false);assert.equal(d.partial,true);assert.equal(d.shape.count,472);
+ assert.equal(d.entries.length,471);assert.equal(d.shape.opaque,1);
+ assert.equal(core.inspectCandidate(core.mediaIdentity(item,domain),result(),d,'book').status,'review_required_partial');
+ assert.doesNotMatch(JSON.stringify(d),/external:opaque|private-token/);
+});
+test('numeric aliases, embedded card IDs and malformed rows cannot silently authorize a write',()=>{
+ const i=core.mediaIdentity(item,domain);
+ for(const row of [{type:'book',card_id:'00123',data:'{}'},
+ {type:'book',card_id:'external:abc',data:JSON.stringify(tv)},
+ {type:'book',card_id:'1.23e2',data:'{}'}]){
+ const d=core.parseCubDump({version:1,bookmarks:[row]});
+ assert.equal(d.ok,false);assert.equal(d.partial,true);
+ assert.equal(core.inspectCandidate(i,result(),d,'book').status,'id_conflict');
+ }
+ const d=core.parseCubDump({version:1,bookmarks:[null,{type:'book',card_id:'',data:'{}'}]});
+ assert.equal(d.ok,false);assert.equal(d.partial,true);assert.equal(d.shape.invalid,2);
+ assert.equal(core.parseCubDump({secuses:false,version:1,bookmarks:[]}).reason,'server_rejected');
 });
