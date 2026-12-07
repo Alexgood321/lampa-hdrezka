@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.12-pilot',
+        version: '1.7.12',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -763,14 +763,18 @@
     function rezkaWatchInstall() {
         if (!Lampa.Player || !Lampa.Player.listener || !Lampa.Player.listener.follow) return;
         Lampa.Player.listener.follow('external',function(data){
+            data=data&&data.data||data;
             var current=rezkaWatchActive;
             if(!current||!current.cloudReserved||!data||data.__lsp_hdrezka_shadow_v1!==current.cloudMarker)return;
             rezkaWatchResolveOwner(current,data,false);
         });
         Lampa.Player.listener.follow('start', function (data) {
+            data=data&&data.data||data;
             var current = rezkaWatchActive;
             if (!current || Date.now() - current.startedAt > 120000) return;
-            if (data && data.url && current.stream && data.url !== current.stream) return;
+            var markerMatches=!!(current.cloudMarker&&data&&data.__lsp_hdrezka_shadow_v1===current.cloudMarker);
+            if(data&&data.__lsp_hdrezka_shadow_v1&&current.cloudMarker&&!markerMatches)return;
+            if(!markerMatches&&data&&data.url&&current.stream&&data.url!==current.stream)return;
             if(current.cloudReserved){
                 if(!data||data.__lsp_hdrezka_shadow_v1!==current.cloudMarker)return;
                 rezkaWatchResolveOwner(current,data,true);
