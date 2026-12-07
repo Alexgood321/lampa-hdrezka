@@ -171,3 +171,13 @@ test('external handoff or rejected claim resumes original Netlify mode without l
   assert.equal('cloudMarker' in h.watchers[0].body,false);assert.equal('stream' in h.watchers[0].body,false);
  }
 });
+
+test('native claim uses exact marker across quality URL rewrite and wrapped start payload',()=>{
+ const h=harness();h.install();let claimed=0;
+ h.window.LampaSyncPro={hdrezkaShadow:{version:1,reserveNative:()=>true,claimNative:m=>{claimed++;return m==='marker';}}};
+ h.launch({page_url:'https://flymaterez.net/series/drama/111-lucky.html'},{title:'Test'},
+   {id:'40',name:'Studio'},{id:'1'},{episode_id:'3'},'https://cdn.example/movie.mp4','marker');
+ h.playerEvents.send('start',{data:{url:'https://cdn.example/another-quality.mp4',__lsp_hdrezka_shadow_v1:'marker'}});
+ h.clock(1022000);h.videoEvents.send('timeupdate',{current:150,duration:3600});h.playerEvents.send('destroy');
+ assert.equal(claimed,1);assert.equal(h.watchers.length,0);
+});
