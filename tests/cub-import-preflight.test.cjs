@@ -102,3 +102,24 @@ test('global timeout ends a stuck scan; late callbacks cannot mutate the report'
  const n=h.reports[0].items.length;h.late()(result());await settle();
  assert.equal(h.reports[0].items.length,n);assert.equal(h.reports.length,1);
 });
+
+test('CUB numeric string version and BOM are supported; unsafe revisions stay blocked',()=>{
+ for(const version of ['0','12345',12345]){
+  const d=core.parseCubDump('\uFEFF'+JSON.stringify({version,bookmarks:[]}));
+  assert.equal(d.ok,true);assert.equal(d.version,Number(version));
+ }
+ for(const version of ['1e3','1.2','-1','9007199254740992',null,{},'secret']){
+  const d=core.parseCubDump({version,bookmarks:[]});
+  assert.equal(d.reason,'invalid_version');
+  assert.doesNotMatch(JSON.stringify(d),/secret|9007199254740992/);
+ }
+});
+test('structural diagnostics never expose response values and malformed rows block entire dump',()=>{
+ const d=core.parseCubDump({version:'7',bookmarks:[{type:'book',card_id:123,data:tv},
+  {type:'book',card_id:'private-user-data',data:'private-token'}],token:'secret-token'});
+ assert.equal(d.ok,false);assert.equal(d.reason,'invalid_bookmark');assert.equal(d.shape.count,2);
+ assert.equal(d.shape.invalid,1);assert.equal(d.shape.rowCardId,'string');
+ assert.equal(d.entries,undefined);assert.doesNotMatch(JSON.stringify(d),/private-|secret-token/);
+ assert.equal(core.parseCubDump('<html>secret-token</html>').reason,'invalid_json');
+ assert.equal(core.parseCubDump({data:{bookmarks:[]}}).reason,'bookmarks_not_array');
+});
