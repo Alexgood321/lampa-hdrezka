@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.15',
+        version: '1.7.16',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -2740,8 +2740,74 @@ function sampleItems(rows,domain,limit) {
     });
     return {items:items,invalid:invalid,duplicates:duplicates,skipped:skipped};
 }
+
+// Target-specific guard for ONE explicitly approved manual add. This does
+// not make a mixed dump globally authoritative or enable bulk writes.
+function targetState(raw,card,group){
+    var d=parseCubDump(raw);
+    if((!d.ok&&!d.partial)||!d.shape||d.shape.invalid||
+        !card||!['book','history'].includes(group)||
+        !/^[1-9]\d{0,11}$/.test(String(card.id))||card.source!=='tmdb')
+        return {status:'blocked'};
+    var kind=card.original_name&&!card.original_title?'tv':
+        card.original_title&&!card.original_name?'movie':'';
+    if(!kind)return {status:'blocked'};
+    var id=String(card.id),matches=0;
+    try{
+        if(typeof raw==='string')raw=JSON.parse(raw.replace(/^\uFEFF/,''));
+        function numericAlias(x){
+            if((typeof x!=='string'&&typeof x!=='number')||!String(x).trim())return '';
+            var n=Number(x);return Number.isSafeInteger(n)&&n>0?String(n):'';
+        }
+        for(var i=0;i<raw.bookmarks.length;i++){
+            var row=raw.bookmarks[i],data=row.data;
+            if(typeof data==='string'){try{data=JSON.parse(data);}catch(ignore){data=null;}}
+            var rowId=String(row.card_id);
+            var rowAlias=numericAlias(row.card_id),embedded=numericAlias(data&&data.id);
+            if(rowId!==id&&rowAlias!==id&&embedded!==id){
+                // An unrelated nonnumeric ID is not a numeric collision, but
+                // require inspectable embedded identity before manual writes.
+                if(!/^[1-9]\d{0,11}$/.test(rowId)&&(!data||
+                    !['string','number'].includes(typeof data.id)||!String(data.id).trim()))
+                    return {status:'opaque_unresolved'};
+                continue;
+            }
+            if(rowId!==id||!data||String(data.id)!==id||
+                (data.source!=='tmdb'&&data.source!=='cub'))return {status:'conflict'};
+            var other=data.original_name&&!data.original_title?'tv':
+                data.original_title&&!data.original_name?'movie':'';
+            if(other!==kind)return {status:'conflict'};
+            if(row.type===group)matches++;
+        }
+        return {status:matches>1?'conflict':matches===1?'present':'absent',version:d.version,count:d.shape.count};
+    }catch(ignore){return {status:'blocked'};}
+}
+function candidateCard(item,answer,status){
+    if(!item||!answer||!status||!['review_required','review_required_partial'].includes(status.status))return null;
+    var list=answer[item.kind]&&answer[item.kind].results;
+    if(!Array.isArray(list))return null;
+    var matches=list.filter(function(c){return c&&String(c.id)===status.id;});
+    if(matches.length!==1)return null;
+    var c=matches[0],tv=item.kind==='tv';
+    var title=tv?c.name:c.title,original=tv?c.original_name:c.original_title;
+    var date=tv?c.first_air_date:c.release_date;
+    if(typeof title!=='string'||!title.trim()||title.length>250||
+        typeof original!=='string'||!original.trim()||original.length>250||
+        typeof date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(date))return null;
+    var out={id:Number(status.id),source:'tmdb'};
+    out[tv?'name':'title']=title;
+    out[tv?'original_name':'original_title']=original;
+    out[tv?'first_air_date':'release_date']=date;
+    ['poster_path','backdrop_path'].forEach(function(k){
+        if(typeof c[k]==='string'&&/^\/[a-zA-Z0-9._-]{1,200}$/.test(c[k]))out[k]=c[k];
+    });
+    if(typeof c.overview==='string'&&c.overview.length<=5000)out.overview=c.overview;
+    if(Array.isArray(c.genre_ids)&&c.genre_ids.length<=30&&c.genre_ids.every(function(n){return Number.isInteger(n)&&n>0;}))out.genre_ids=c.genre_ids.slice();
+    ['vote_average','vote_count','popularity'].forEach(function(k){if(typeof c[k]==='number'&&Number.isFinite(c[k])&&c[k]>=0)out[k]=c[k];});
+    return out;
+}
         /* CUB_PREFLIGHT_END */
-        return {mediaIdentity:mediaIdentity,parseCubDump:parseCubDump,inspectCandidate:inspectCandidate,sampleItems:sampleItems};
+        return {mediaIdentity:mediaIdentity,parseCubDump:parseCubDump,inspectCandidate:inspectCandidate,sampleItems:sampleItems,targetState:targetState,candidateCard:candidateCard};
     })();
 
     // Explicit, bounded preflight. No Favorite.add, Timeline.update, server
@@ -2760,20 +2826,100 @@ function sampleItems(rows,domain,limit) {
         var b=cubPreflightContext();
         return !!b&&Object.keys(a).every(function(k){return a[k]===b[k];});
     }
-    function cubPreflightRun(){
-        if(cubPreflightBusy)return Lampa.Noty.show('CUB: проверка уже выполняется');
+    var cubDeliveryBusy=false;
+    function cubDeliverOne(ctx,choice){
+        if(cubDeliveryBusy||cubPreflightBusy||!cubPreflightSame(ctx))return Lampa.Noty.show('CUB: контекст изменился или операция уже выполняется');
+        if(!choice||!choice.card||!['book','history'].includes(choice.group))return;
+        cubDeliveryBusy=true;
+        var card=choice.card,group=choice.group,finished=false,attempted=false,before=null;
+        var api=Lampa.Account.Api;
+        function done(message,after){
+            if(finished)return;
+            finished=true;cubDeliveryBusy=false;clearTimeout(deadline);
+            var same=cubPreflightSame(ctx);
+            var items=[{title:same?message:'Контекст изменился. Проверка остановлена; возможную запись проверяйте в исходном профиле.'},
+                {title:'Карточка: '+(card.name||card.title)+' · TMDB '+card.id},
+                {title:group==='book'?'Группа: Закладки':'Группа: История (закладка, не подробный журнал)'},
+                {title:'Попыток записи: '+(attempted?1:0)}];
+            if(same&&before&&after)items.push({title:'Записей CUB до / после: '+before.count+' / '+after.count});
+            Lampa.Select.show({title:'HDRezka → CUB: доставка',items:items,onSelect:function(){}});
+        }
+        var deadline=setTimeout(function(){done(attempted?'Доставка не подтверждена. Повторная отправка заблокирована.':'Проверка не завершена. Записи не было.');},35000);
+        function guard(){if(finished)return false;if(!cubPreflightSame(ctx)){done('Контекст изменился');return false;}return true;}
+        function dump(cb){
+            try{api.load('bookmarks/dump',{dataType:'text'}).then(function(raw){
+                if(guard())cb(cubPreflightCore.targetState(raw,card,group));
+            }).catch(function(){if(guard())done(attempted?'Ответ записи неизвестен: чтение CUB не удалось. Повтор не выполняется.':'Не удалось проверить CUB; записи не было.');});}
+            catch(ignore){done('Интерфейс CUB недоступен');}
+        }
+        function readback(){
+            if(!guard())return;
+            dump(function(after){
+                if(after.status==='present'&&after.version>=before.version){
+                    done('Доставка подтверждена свежим списком CUB',after);
+                    // Native cache refresh is optional; the server readback is the receipt.
+                    if(cubPreflightSame(ctx)&&Lampa.Account.Bookmarks&&typeof Lampa.Account.Bookmarks.update==='function')
+                        try{Lampa.Account.Bookmarks.update();}catch(ignore){}
+                }else done('Доставка не подтверждена ('+after.status+'). Автоматического повтора нет.',after);
+            });
+        }
+        dump(function(state){
+            if(state.status==='present')return done('Уже есть в CUB. Запись пропущена.');
+            if(state.status!=='absent')return done('Запись заблокирована: '+state.status);
+            before=state;
+            // Keep a durable one-shot marker before the request. No credentials,
+            // source URLs or personal titles in the journal. Conservative across
+            // account changes: same profile/card/group stays blocked after attempt.
+            var key='rezka_cub_manual_v1:'+ctx.profile+':'+group+':'+card.id;
+            try{
+                if(!/^[a-zA-Z0-9_-]{1,80}$/.test(ctx.profile))return done('Не подтверждён ID профиля');
+                if(localStorage.getItem(key))return done('Ранее была попытка доставки. Повтор заблокирован.');
+                localStorage.setItem(key,'attempted');
+                if(localStorage.getItem(key)!=='attempted')return done('Журнал не сохранён; запись отменена.');
+            }catch(ignore){return done('Локальный журнал недоступен; запись отменена.');}
+            if(!guard())return;
+            attempted=true;
+            // Use the same endpoint and fields as Lampa Bookmarks.processQueue.
+            // Avoid its deferred queue: credentials are captured at invocation.
+            try{
+                api.load('bookmarks/add',{}, {type:group,data:JSON.stringify(card),card_id:card.id,id:0})
+                    .then(readback,readback);
+            }catch(ignore){readback();}
+        });
+    }
+    function cubPreflightRun(pilot){
+        if(cubPreflightBusy||cubDeliveryBusy)return Lampa.Noty.show('CUB: проверка уже выполняется');
+        pilot=pilot===true;
         if(!Lampa.Select||typeof Lampa.Select.show!=='function')return Lampa.Noty.show('CUB: меню недоступно');
         var ctx=cubPreflightContext();
         if(!ctx)return Lampa.Noty.show('CUB: войдите в аккаунт и включите синхронизацию');
         cubPreflightBusy=true;
-        var ended=false,timeout=null,rows=[],favorites=null,history=null,dump=null;
+        var ended=false,timeout=null,rows=[],favorites=null,history=null,dump=null,choices=[];
         function finish(reason){
             if(ended)return;
             ended=true;clearTimeout(timeout);cubPreflightBusy=false;
-            if(!cubPreflightSame(ctx)){rows=[];reason='Аккаунт, профиль или источник изменился. Результат отброшен.';}
+            if(!cubPreflightSame(ctx)){rows=[];choices=[];reason='Аккаунт, профиль или источник изменился. Результат отброшен.';}
             if(reason)rows.unshift({title:reason});
             rows.unshift({title:'Только диагностика · записей в CUB: 0'});
-            Lampa.Select.show({title:'HDRezka → CUB: проверка',items:rows,onSelect:function(){}});
+            if(pilot&&choices.length&&!reason){
+                rows.unshift({title:'Выберите один кандидат. Запись только после отдельного подтверждения.'});
+                var expires=Date.now()+300000,used=false;
+                Lampa.Select.show({title:'HDRezka → CUB: ручной тест',items:rows,onSelect:function(selected){
+                    if(used||Date.now()>expires||!cubPreflightSame(ctx)||!selected||
+                        !Number.isInteger(selected.cubChoice)||!choices[selected.cubChoice])return;
+                    var choice=choices[selected.cubChoice];
+                    used=true;
+                    Lampa.Select.show({title:'Подтвердите совпадение и добавление',items:[
+                        {title:'Отмена',confirm:false},
+                        {title:'Добавить '+(choice.card.name||choice.card.title)+' · '+(choice.card.original_name||choice.card.original_title)+
+                            ' · '+(choice.card.first_air_date||choice.card.release_date)+' · TMDB '+choice.card.id+
+                            ' · '+(choice.group==='book'?'Закладки':'История (обычная закладка)'),confirm:true}
+                    ],onSelect:function(a){
+                        if(!a||!a.confirm||Date.now()>expires||!cubPreflightSame(ctx))return;
+                        cubDeliverOne(ctx,choice);
+                    }});
+                }});
+            }else Lampa.Select.show({title:'HDRezka → CUB: проверка',items:rows,onSelect:function(){}});
         }
         function guard(){if(ended)return false;if(!cubPreflightSame(ctx)){finish('Контекст изменился');return false;}return true;}
         function read(path,cb){
@@ -2787,7 +2933,7 @@ function sampleItems(rows,domain,limit) {
             }
             try{rezkaFetchFavorites(path,done);}catch(ignore){done('Ошибка чтения',null);}
         }
-        timeout=setTimeout(function(){finish('Лимит времени; частичный отчёт');},90000);
+        timeout=setTimeout(function(){finish('Лимит времени; частичный отчёт');},pilot?150000:90000);
         Lampa.Noty.show('CUB: проверяем источники без записи…');
         read('/favorites/',function(err,html){
             if(!err){try{favorites=rezkaParseFavorites(html,1);}catch(ignore){err='Ошибка разбора';}}
@@ -2842,7 +2988,7 @@ function sampleItems(rows,domain,limit) {
             }catch(ignore){finish('CUB: интерфейс чтения недоступен');}
         }
         function preview(){
-            var f=cubPreflightCore.sampleItems(favorites?favorites.items:[],ctx.domain,5);
+            var f=cubPreflightCore.sampleItems(favorites?favorites.items:[],ctx.domain,pilot?12:5);
             var historyRows=history?history.items.map(function(item){
                 var year=String(item.details||'').match(/\b(?:19|20)\d{2}\b/);
                 return {title:item.title,url:item.url,year:year?year[0]:''};
@@ -2862,9 +3008,15 @@ function sampleItems(rows,domain,limit) {
                 function result(answer){
                     if(!guard())return;
                     var status=cubPreflightCore.inspectCandidate(item,answer,dump,task.group);
-                    rows.push({title:(task.group==='book'?'Закладки: ':'История: ')+item.title+
+                    var row={title:(task.group==='book'?'Закладки: ':'История: ')+item.title+
                         (item.year?' ('+item.year+')':'')+' · '+(labels[status.status]||status.status)+
-                        (status.id?' · TMDB '+status.id:'')});
+                        (status.id?' · TMDB '+status.id:'')};
+                    if(pilot){
+                        var card=cubPreflightCore.candidateCard(item,answer,status);
+                        if(card){row.cubChoice=choices.length;choices.push({card:card,group:task.group});
+                            row.title=(task.group==='book'?'Добавить в закладки: ':'Добавить карточку в историю: ')+item.title+' · TMDB '+card.id;}
+                    }
+                    rows.push(row);
                     next();
                 }
                 if(!item.kind||!item.year||!Lampa.Api||typeof Lampa.Api.search!=='function')return result(null);
@@ -2888,7 +3040,10 @@ function sampleItems(rows,domain,limit) {
         rezkaAddButtonSettings();
         Lampa.SettingsApi.addParam({component:'rezka',param:{name:'rezka_cub_preflight',type:'button'},
             field:{name:'CUB: диагностика импорта',description:'Проверить избранное, историю и совпадения. Без записи.'},
-            onChange:cubPreflightRun});
+            onChange:function(){cubPreflightRun(false);}});
+        Lampa.SettingsApi.addParam({component:'rezka',param:{name:'rezka_cub_manual_delivery',type:'button'},
+            field:{name:'CUB: тест одной записи',description:'Ручное подтверждение и проверка доставки одной карточки. Без массового импорта.'},
+            onChange:function(){cubPreflightRun(true);}});
 
         Lampa.SettingsApi.addParam({
             component: 'rezka',
