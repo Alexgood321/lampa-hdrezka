@@ -17,18 +17,43 @@ function mediaIdentity(item,domain) {
     }catch(ignore){return null;}
 }
 function parseCubDump(raw) {
+    var shape={input:raw===null?'null':Array.isArray(raw)?'array':typeof raw};
+    function fail(reason){return {ok:false,reason:reason,shape:shape};}
+    function type(v){return v===null?'null':Array.isArray(v)?'array':typeof v;}
     try {
         if(typeof raw==='string'){
-            if(raw.length>4000000)return {ok:false,reason:'dump_too_large'};
-            raw=JSON.parse(raw);
+            shape.length=raw.length;
+            if(raw.length>4000000)return fail('dump_too_large');
+            try{raw=JSON.parse(raw.replace(/^\uFEFF/,''));}catch(ignore){return fail('invalid_json');}
         }
-        if(!raw||!Array.isArray(raw.bookmarks)||raw.bookmarks.length>10000||
-            !Number.isSafeInteger(raw.version)||raw.version<0)return {ok:false,reason:'invalid_dump'};
-        var entries=[];
+        shape.root=type(raw);
+        if(!raw||typeof raw!=='object'||Array.isArray(raw))return fail('invalid_root');
+        // Report only allowlisted field presence/types, never raw values or dynamic keys.
+        shape.bookmarks=type(raw.bookmarks);
+        shape.version=type(raw.version);
+        shape.data=type(raw.data);
+        shape.results=type(raw.results);
+        shape.success=type(raw.success);
+        shape.secuses=type(raw.secuses);
+        if(!Array.isArray(raw.bookmarks))return fail('bookmarks_not_array');
+        shape.count=raw.bookmarks.length;
+        if(raw.bookmarks.length>10000)return fail('too_many_bookmarks');
+        var version=raw.version;
+        if(typeof version==='string'&&/^(0|[1-9]\d{0,15})$/.test(version))version=Number(version);
+        if(!Number.isSafeInteger(version)||version<0)return fail('invalid_version');
+        var entries=[],invalid=0;
         for(var i=0;i<raw.bookmarks.length;i++){
             var row=raw.bookmarks[i];
-            if(!row||typeof row.type!=='string'||!(/^[1-9]\d{0,11}$/.test(String(row.card_id))))
-                return {ok:false,reason:'invalid_bookmark'};
+            if(!row||typeof row.type!=='string'||!(/^[1-9]\d{0,11}$/.test(String(row.card_id)))){
+                invalid++;
+                if(!shape.row){
+                    shape.row=type(row);
+                    shape.rowType=type(row&&row.type);
+                    shape.rowCardId=type(row&&row.card_id);
+                    shape.rowData=type(row&&row.data);
+                }
+                continue;
+            }
             var card=row.data;
             if(typeof card==='string'){try{card=JSON.parse(card);}catch(ignore){card=null;}}
             var kind=card&&card.original_name&&!card.original_title?'tv':
@@ -37,8 +62,10 @@ function parseCubDump(raw) {
                 (card.source==='tmdb'||card.source==='cub');
             entries.push({type:row.type,id:String(row.card_id),kind:valid?kind:''});
         }
-        return {ok:true,version:raw.version,entries:entries};
-    }catch(ignore){return {ok:false,reason:'invalid_dump'};}
+        shape.invalid=invalid;
+        if(invalid)return fail('invalid_bookmark');
+        return {ok:true,version:version,entries:entries,shape:shape};
+    }catch(ignore){return fail('invalid_dump');}
 }
 function inspectCandidate(item,answer,dump,group) {
     if(!item||!item.kind||!item.year||!normTitle(item.title))return {status:'missing_identity'};
