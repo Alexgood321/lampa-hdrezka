@@ -67,3 +67,22 @@ test('conflicting explicit IMDb links block fallback rather than choosing an ID'
  const doc={querySelector:()=>null,querySelectorAll:s=>s==='.b-post__info tr'?[]:['https://www.imdb.com/title/tt1234567/','https://imdb.com/title/tt7654321/','https://example.test/title/tt9999999/'].map(url=>({getAttribute:()=>url}))};
  const result=c.parse(doc,'https://rezka.test','123');assert.equal(result.imdbConflict,true);assert.equal(result.imdbId,null);
 });
+
+test('continue history parser retains observed episode, watched marker and explicit timestamp without inventing timecode',()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalContinueRows('),src.indexOf('    function rezkaUniversalSource(){'));
+ const context={URL,Date,rezkaContinueHints:()=>({season:'2',episode:'3',voice:'Studio'})};
+ vm.createContext(context);vm.runInContext(body+'\nthis.parse=rezkaUniversalContinueRows;',context);
+ const make=(key,dt)=>({getAttribute:()=>key,querySelector:()=>({querySelector:()=>dt?{getAttribute:()=>dt}:null})});
+ const items=[{url:'https://rezka.test/series/drama/123-title.html',title:'Title',details:'2026, сериал',date:'Сегодня',watched:true},
+ {url:'https://rezka.test/films/drama/124-title.html',title:'Film',details:'2025',date:'Вчера',watched:false}];
+ const rows=[make('videosave_1','2026-12-08T19:00:00+03:00'),make('videosave_2','2026-12-07 10:00')];
+ const doc={title:'Досмотреть',querySelector:()=>null,querySelectorAll:()=>rows};
+ const result=context.parse(doc,{items,error:''},'https://rezka.test');
+ assert.equal(result.items[0].season,2);assert.equal(result.items[0].episode,3);
+ assert.equal(result.items[0].watchedMarker,true);assert.equal(result.items[0].sourceDateMs,Date.parse('2026-12-08T19:00:00+03:00'));
+ assert.equal(result.items[1].sourceDateMs,null);assert.equal(result.items[1].season,null);
+ assert.ok(!('position' in result.items[0]));assert.ok(!('completed' in result.items[0]));
+ assert.throws(()=>context.parse(doc,{items:items.slice(0,1)},'https://rezka.test'),/history_parser_partial/);
+ rows[1]=make('videosave_1',null);assert.throws(()=>context.parse(doc,{items},'https://rezka.test'),/history_row_identity/);
+});
+test('history adapter is exported without writing history or playback',()=>{const h=harness();assert.equal(typeof h.adapter.history,'function');assert.equal(typeof h.adapter.historyEvidence,'function');});

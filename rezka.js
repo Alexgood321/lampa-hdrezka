@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.21',
+        version: '1.7.22',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3255,8 +3255,50 @@ function candidateCard(item,answer,status){
         return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,imdbConflict:imdb.length>1,originalTitle:originalTitle,directors:directors,runtime:runtime,identityVerified:true};
     }
 
+
+    // The continue list is a resume observation, NOT a full watch journal.
+    // Only explicit offset-aware timestamps are accepted as playback-date
+    // evidence; display strings, relative dates and watched icons are not timecodes.
+    function rezkaUniversalContinueRows(doc,parsed,domain){
+        if(!parsed||parsed.error||!Array.isArray(parsed.items))throw Error('history_parser_rejected');
+        if(doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]')||
+           /just a moment|checking your browser|attention required|^(?:вход|login|sign in)\s*$/i.test(String(doc.title||'')))
+            throw Error('history_not_authenticated');
+        var rows=doc.querySelectorAll('.b-videosaves__list_item[id^="videosave"]');
+        if(rows.length!==parsed.items.length||rows.length>3000)throw Error('history_parser_partial');
+        if(!rows.length)throw Error('history_empty_unverified');
+        var seen=Object.create(null),paths=Object.create(null),out=[];
+        function label(v,n){return String(v||'').trim().replace(/\s+/g,' ').slice(0,n);}
+        function number(v,max){return /^\d{1,4}$/.test(String(v||''))&&Number(v)<=max?Number(v):null;}
+        for(var i=0;i<rows.length;i++){
+            var row=rows[i],item=parsed.items[i],key=String(row.getAttribute('id')||'');
+            if(!/^videosave[a-zA-Z0-9_-]{1,80}$/.test(key)||seen[key])throw Error('history_row_identity');
+            seen[key]=true;
+            var u=new URL(item.url),m=u.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/(?:[^/]+\/)*([1-9]\d{0,11})(?:-[^/]+)?\.html\/?$/i);
+            if(!m||u.origin!==new URL(domain).origin||u.username||u.password)throw Error('history_media_identity');
+            if(paths[m[2]]&&paths[m[2]]!==u.pathname)throw Error('history_media_conflict');
+            paths[m[2]]=u.pathname;
+            var hint=rezkaContinueHints(item.info),kind=m[1].toLowerCase(),type=kind==='films'?'movie':kind==='series'||kind==='tv-series'?'tv':'';
+            var year=(String(item.details||'').match(/\b(?:19|20)\d{2}\b/g)||[]).filter(function(y,j,a){return a.indexOf(y)===j;});
+            var date=row.querySelector('.td.date'),time=date&&date.querySelector('time[datetime]');
+            var raw=time?String(time.getAttribute('datetime')||''):'',at=null;
+            if(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)){
+                var v=Date.parse(raw);if(Number.isSafeInteger(v)&&v>0)at=v;
+            }
+            var season=number(hint.season,999),episode=number(hint.episode,9999);
+            if(type!=='tv'||season===null||episode===null||episode<1){season=null;episode=null;}
+            var title=label(item.title,200);if(!title)throw Error('history_title_missing');
+            out.push({rowId:key,sourceId:m[2],title:title,year:year.length===1?year[0]:'',kind:type,
+                season:season,episode:episode,voice:label(hint.voice,100),dateLabel:label(item.date,100),watchedMarker:item.watched===true,
+                sourceDateMs:at});
+        }
+        // Keep stable row order independent of the site's sort order.
+        out.sort(function(a,b){return a.rowId.localeCompare(b.rowId);});
+        return {items:out,paths:paths};
+    }
+
     function rezkaUniversalSource(){
-        var busy=false,lastReport=null,lastVerified=null,lastContext=null,lastPaths=null;
+        var busy=false,lastReport=null,lastVerified=null,lastContext=null,lastPaths=null,lastHistoryContext=null,lastHistoryPaths=null;
         function configuration(){
             if(!isLoggedIn()||!getBridge()||getBridgeToken().length<32)return null;
             var domain=new URL(getDomain()),bridge=new URL(getBridge());
@@ -3441,13 +3483,54 @@ function candidateCard(item,answer,status){
                     evidence:{mode:'observation',collections:detail.collections,unknownCounts:detail.unknownCounts,pages:detail.pages,pathOnly:detail.pathOnly,passes:detail.passes}};
             }finally{busy=false;}
         }
+
+        async function history(){
+            if(busy)throw Error('source_busy');
+            var initial=configuration();if(!initial)throw Error('history_not_authenticated');
+            busy=true;
+            // Do not retain eligible paths after any failed scan.
+            lastHistoryContext=null;lastHistoryPaths=null;
+            function guard(){
+                var c=configuration();
+                if(!c||Object.keys(initial).some(function(k){return initial[k]!==c[k];}))throw Error('source_scope_changed');
+            }
+            function read(status){
+                guard();
+                return new Promise(function(resolve,reject){
+                    var settled=false,t=setTimeout(function(){finish(null);},22000);
+                    function finish(raw){
+                        if(settled)return;settled=true;clearTimeout(t);
+                        try{
+                            guard();
+                            if(typeof raw!=='string'||raw.length>3000000)throw Error('history_read_failed');
+                            if(status){var r=JSON.parse(raw);if(!r||r.ok!==true||r.authenticated!==true||r.origin!==new URL(initial.domain).origin)throw Error('history_not_authenticated');}
+                            resolve(raw);
+                        }catch(e){reject(e);}
+                    }
+                    try{
+                        if(status)bridgeRequest(bridgeURL('/v1/status'),false,finish,function(){finish(null);});
+                        else rezkaFetchFavorites('/continue/',function(err,raw){finish(err?null:raw);});
+                    }catch(ignore){finish(null);}
+                });
+            }
+            function parse(raw){
+                var doc=new DOMParser().parseFromString(raw,'text/html');
+                return rezkaUniversalContinueRows(doc,rezkaParseContinue(raw),initial.domain);
+            }
+            try{
+                await read(true);var a=parse(await read(false)),b=parse(await read(false));await read(true);guard();
+                if(JSON.stringify(a.items)!==JSON.stringify(b.items))throw Error('history_snapshot_changed');
+                lastHistoryContext=initial;lastHistoryPaths=b.paths;
+                return {authenticated:true,scope:initial.scope,mode:'continue_observation',items:b.items,requests:4,fullHistory:false};
+            }finally{busy=false;}
+        }
         // Resolve an external identity only from a successfully observed member.
         // Never export HTML, cookies, account labels or arbitrary URLs.
-        async function evidence(sourceId){
-            var initial=configuration();
-            if(busy||!initial||!lastContext||!lastPaths||!Object.keys(initial).every(function(k){return initial[k]===lastContext[k];})||
-                typeof sourceId!=='string'||!Object.prototype.hasOwnProperty.call(lastPaths,sourceId))throw Error('source_member_unverified');
-            var path=lastPaths[sourceId];
+        async function evidence(sourceId,historyOnly){
+            var initial=configuration(),ctx=historyOnly===true?lastHistoryContext:lastContext,paths=historyOnly===true?lastHistoryPaths:lastPaths;
+            if(busy||!initial||!ctx||!paths||!Object.keys(initial).every(function(k){return initial[k]===ctx[k];})||
+                typeof sourceId!=='string'||!Object.prototype.hasOwnProperty.call(paths,sourceId))throw Error('source_member_unverified');
+            var path=paths[sourceId];
             var html=await new Promise(function(resolve,reject){
                 var settled=false,t=setTimeout(function(){finish(null);},22000);
                 function finish(raw){if(settled)return;settled=true;clearTimeout(t);
@@ -3463,7 +3546,7 @@ function candidateCard(item,answer,status){
             if(doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]'))throw Error('source_detail_unverified');
             return rezkaUniversalIdentityMetadata(doc,initial.domain,sourceId);
         }
-        return Object.freeze({version:1,context:context,scan:scan,evidence:evidence,report:function(){return lastReport?Object.assign({},lastReport):null;}});
+        return Object.freeze({version:1,context:context,scan:scan,evidence:evidence,history:history,historyEvidence:function(id){return evidence(id,true);},report:function(){return lastReport?Object.assign({},lastReport):null;}});
     }
 
     function startPlugin() {

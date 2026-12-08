@@ -1,0 +1,3 @@
+# Universal history source 1.7.22
+
+HDRezka `/continue/` is a resume surface, not full playback history. Two authenticated reads, exact parser row counts, stable videosave row ID and canonical path membership. Season/episode and watched icon are observations only. Only explicit offset-aware ISO timestamp from `.td.date time[datetime]` is accepted; no conversion of relative display dates, no fabricated duration or playback seconds. Missing timestamp is not an error, but cannot independently establish a new playback event. Separate source path cache for identity resolution. Actual mirror markup must be verified by a live scan. No changes to Netlify or existing favorites/players.
