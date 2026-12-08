@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.17',
+        version: '1.7.18',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3275,11 +3275,21 @@ function candidateCard(item,answer,status){
                     try{bridgeRequest(bridgeURL('/v1/status'),false,finish,function(){finish(null);});}catch(ignore){finish(null);}
                 });
             }
-            function parse(html,p){
+            function parse(html,p,phase){
                 var doc=new DOMParser().parseFromString(html,'text/html'),r=rezkaParseFavorites(html,p);
-                if(r.error||!doc.querySelector('.b-favorites_content')||doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]'))throw Error('source_page_unverified');
-                if(doc.querySelectorAll('.b-content__inline_item').length!==r.items.length||
-                    doc.querySelectorAll('a.b-favorites_content__cats_list_link').length!==r.cats.length)throw Error('source_parser_partial');
+                var title=String(doc.title||'');
+                if(doc.querySelector('#challenge-form, .cf-challenge')||/just a moment|checking your browser|attention required/i.test(title))
+                    throw Error('source_'+phase+'_challenge');
+                if(doc.querySelector('form[action*="login"] input[name="login_password"]')||/^(?:вход|login|sign in)\s*$/i.test(title.trim()))
+                    throw Error('source_'+phase+'_login');
+                if(r.error)throw Error('source_'+phase+'_parser_rejected');
+                var cards=doc.querySelectorAll('.b-content__inline_item'),cats=doc.querySelectorAll('a.b-favorites_content__cats_list_link');
+                // The actual favorites parser supports mirrors without the optional
+                // b-favorites_content wrapper. Require collection-specific structural
+                // evidence instead; a generic public film grid or user header alone
+                // must never advance the baseline.
+                if(!cats.length&&!doc.querySelector('.b-favorites_content'))throw Error('source_'+phase+'_structure');
+                if(cards.length!==r.items.length||cats.length!==r.cats.length)throw Error('source_'+phase+'_parser_partial');
                 return {doc:doc,parsed:r};
             }
             function categories(x){
@@ -3302,12 +3312,12 @@ function candidateCard(item,answer,status){
                 return {sourceId:id,title:String(row.title||'').slice(0,200),year:String(row.year||''),kind:type};
             }
             async function pass(){
-                var before=categories(parse(await read('/favorites/'),1)),all=Object.create(null);
+                var before=categories(parse(await read('/favorites/'),1,'index')),all=Object.create(null);
                 for(var i=0;i<before.length;i++){
                     var c=before[i],seen=Object.create(null),done=false,total=0;
                     for(var p=1;p<=20;p++){
                         var path='/favorites/'+c.id+'/'+(p>1?'page/'+p+'/':'');
-                        var page=parse(await read(path),p),nodes=page.doc.querySelectorAll('.b-content__inline_item');
+                        var page=parse(await read(path),p,'collection'),nodes=page.doc.querySelectorAll('.b-content__inline_item');
                         if(JSON.stringify(categories(page))!==JSON.stringify(before))throw Error('source_categories_changed');
                         for(var j=0;j<page.parsed.items.length;j++){
                             var x=item(page.parsed.items[j],nodes[j]);
@@ -3322,7 +3332,7 @@ function candidateCard(item,answer,status){
                     }
                     if(!done)throw Error('source_page_limit');
                 }
-                if(JSON.stringify(categories(parse(await read('/favorites/'),1)))!==JSON.stringify(before))throw Error('source_categories_changed');
+                if(JSON.stringify(categories(parse(await read('/favorites/'),1,'index')))!==JSON.stringify(before))throw Error('source_categories_changed');
                 return {collections:before,items:Object.keys(all).sort().map(function(k){return all[k];})};
             }
             try{
