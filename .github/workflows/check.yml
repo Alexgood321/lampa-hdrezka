@@ -1,7 +1,7 @@
 name: Validate HDRezka plugin and bridges
 on:
   push:
-    branches: [main, feature/universal-favorites-source-v1, feature/universal-favorites-source-fix-20261208]
+    branches: [main, feature/universal-favorites-source-v1, feature/universal-favorites-source-fix-20261208, feature/universal-favorites-observation-20261208]
   pull_request:
 jobs:
   validate:

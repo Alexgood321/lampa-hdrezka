@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.18',
+        version: '1.7.19',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3225,7 +3225,7 @@ function candidateCard(item,answer,status){
     // Universal Sync source adapter, fixed-account opt-in pilot. No writes.
     // The local configured login is not independent proof of upstream identity.
     function rezkaUniversalSource(){
-        var busy=false;
+        var busy=false,lastReport=null;
         function configuration(){
             if(!isLoggedIn()||!getBridge()||getBridgeToken().length<32)return null;
             var domain=new URL(getDomain()),bridge=new URL(getBridge());
@@ -3241,13 +3241,16 @@ function candidateCard(item,answer,status){
             var initial=configuration();if(!initial)throw Error('source_not_authenticated');
             busy=true;
             var requests=0;
+            var detail={phase:'status',collections:0,unknownCounts:0,pages:0,pathOnly:0,checkedCards:0,requests:0};
+            lastReport=detail;
+            function fail(code){throw Error(code);}
             function guard(){
                 var c=configuration();
                 if(!c||Object.keys(initial).some(function(k){return initial[k]!==c[k];}))throw Error('source_scope_changed');
             }
             function read(path){
                 guard();
-                if(++requests>80)throw Error('source_request_limit');
+                if((detail.requests=++requests)>80)throw Error('source_request_limit');
                 return new Promise(function(resolve,reject){
                     var settled=false,t=setTimeout(function(){finish(null);},22000);
                     function finish(html){
@@ -3260,7 +3263,7 @@ function candidateCard(item,answer,status){
                 });
             }
             function status(){
-                guard();if(++requests>80)throw Error('source_request_limit');
+                guard();if((detail.requests=++requests)>80)throw Error('source_request_limit');
                 return new Promise(function(resolve,reject){
                     var settled=false,t=setTimeout(function(){finish(null);},22000);
                     function finish(raw){
@@ -3292,56 +3295,116 @@ function candidateCard(item,answer,status){
                 if(cards.length!==r.items.length||cats.length!==r.cats.length)throw Error('source_'+phase+'_parser_partial');
                 return {doc:doc,parsed:r};
             }
+            function optionalCount(raw){
+                raw=String(raw==null?'':raw).trim();
+                var m=raw.match(/^\(?\s*(\d{1,5}|\d{1,3}(?:[ \u00a0\u202f]\d{3})+)\s*\)?$/);
+                if(!m)return null;
+                var n=Number(m[1].replace(/\s/g,''));
+                return Number.isSafeInteger(n)&&n<=20000?n:null;
+            }
             function categories(x){
                 var seen=Object.create(null);
-                if(!x.parsed.cats.length||x.parsed.cats.length>10)throw Error('source_categories_unverified');
-                return x.parsed.cats.map(function(c){
-                    var raw=String(c.count||'').trim();
-                    if(!/^[1-9]\d{0,11}$/.test(c.id)||seen[c.id]||!/^\d{1,5}$/.test(raw)||Number(raw)>20000)throw Error('source_category_count');
-                    seen[c.id]=true;return {id:c.id,count:Number(raw)};
-                }).sort(function(a,b){return a.id.localeCompare(b.id);});
+                if(!x.parsed.cats.length||x.parsed.cats.length>40)fail('source_categories_unverified');
+                x.parsed.cats.forEach(function(c){
+                    if(!/^(?:0|[1-9]\d{0,11})$/.test(c.id))fail('source_category_id');
+                    var n=optionalCount(c.count);
+                    if(Object.prototype.hasOwnProperty.call(seen,c.id)){
+                        if(seen[c.id]!==null&&n!==null&&seen[c.id]!==n)fail('source_category_conflict');
+                        if(seen[c.id]===null)seen[c.id]=n;
+                    }else seen[c.id]=n;
+                });
+                var ids=Object.keys(seen).sort();
+                if(ids.length>10)fail('source_category_limit');
+                return ids.map(function(id){return {id:id,count:seen[id]};});
             }
             function item(row,node){
-                var u=new URL(row.url),m=u.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/(?:[^/]+\/)*([1-9]\d{0,11})-[^/]+\.html\/?$/i);
+                var u=new URL(row.url),m=u.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/(?:[^/]+\/)*([1-9]\d{0,11})(?:-[^/]+)?\.html\/?$/i);
                 if(u.origin!==new URL(initial.domain).origin||u.username||u.password||!m)throw Error('source_identity_unverified');
-                // A canonical path ID is checked against the actual card data-id.
-                // Do not infer identity from the slug if the independent marker is missing.
-                var id=node.getAttribute('data-id');
-                if(id!==m[2])throw Error('source_identity_unverified');
-                var type=m[1]==='films'?'movie':m[1]==='series'||m[1]==='tv-series'?'tv':'';
-                return {sourceId:id,title:String(row.title||'').slice(0,200),year:String(row.year||''),kind:type};
+                // The public film ID in a canonical path is useful for observing
+                // memberships, but is not independent proof of a TMDB mapping.
+                var id=node.getAttribute('data-id'),marker=String(id==null?'':id).trim();
+                if(marker&&marker!==m[2])fail('source_identity_conflict');
+                if(!marker)detail.pathOnly++;
+                detail.checkedCards++;
+                var kind=m[1].toLowerCase(),type=kind==='films'?'movie':kind==='series'||kind==='tv-series'?'tv':'';
+                return {sourceId:m[2],title:String(row.title||'').slice(0,200),year:String(row.year||''),kind:type};
+            }
+            function indexOfPage(page,category,current){
+                var links=page.doc.querySelectorAll('.b-navigation a[href], .b-pagination a[href]'),max=current,immediate=false;
+                for(var i=0;i<links.length;i++){
+                    var url=rezkaSiteURL(links[i].getAttribute('href'));
+                    if(!url)continue;
+                    var path=new URL(url).pathname,m=path.match(/^\/favorites\/(?:(\d+)\/)?(?:page\/(\d+)\/?)?$/);
+                    if(!m||(m[1]||'')!==category)continue;
+                    var n=Number(m[2]||1);
+                    if(!Number.isSafeInteger(n)||n<1||n>20)fail('source_page_limit');
+                    max=Math.max(max,n);
+                    if(n===current+1)immediate=true;
+                }
+                // Follow the same category only, reject visible pagination gaps.
+                if(max>current&&!immediate)fail('source_pagination_gap');
+                if(page.parsed.next!==immediate)fail('source_pagination_scope');
+                return immediate;
+            }
+            function compatibleCategories(expected,actual){
+                if(expected.length!==actual.length)return false;
+                return expected.every(function(c,i){
+                    return c.id===actual[i].id&&(c.count===null||actual[i].count===null||c.count===actual[i].count);
+                });
             }
             async function pass(){
-                var before=categories(parse(await read('/favorites/'),1,'index')),all=Object.create(null);
-                for(var i=0;i<before.length;i++){
-                    var c=before[i],seen=Object.create(null),done=false,total=0;
+                detail.phase='index';
+                var root=parse(await read('/favorites/'),1,'index'),before=categories(root),all=Object.create(null),memberships=[];
+                detail.collections=before.length;detail.unknownCounts=before.filter(function(c){return c.count===null;}).length;
+                // The root may be an aggregate or a separate default list. Scan
+                // it as well, never assume that the category union covers it.
+                var scopes=[{id:'',count:null}].concat(before);
+                for(var i=0;i<scopes.length;i++){
+                    var c=scopes[i],seen=Object.create(null),done=false,total=0;
+                    detail.phase=c.id?'collection':'root';
                     for(var p=1;p<=20;p++){
-                        var path='/favorites/'+c.id+'/'+(p>1?'page/'+p+'/':'');
-                        var page=parse(await read(path),p,'collection'),nodes=page.doc.querySelectorAll('.b-content__inline_item');
-                        if(JSON.stringify(categories(page))!==JSON.stringify(before))throw Error('source_categories_changed');
+                        var path='/favorites/'+(c.id?c.id+'/':'')+(p>1?'page/'+p+'/':'');
+                        var page=!c.id&&p===1?root:parse(await read(path),p,c.id?'collection':'index');
+                        detail.pages++;
+                        var nodes=page.doc.querySelectorAll('.b-content__inline_item');
+                        if(!compatibleCategories(before,categories(page)))fail('source_categories_changed');
                         for(var j=0;j<page.parsed.items.length;j++){
-                            var x=item(page.parsed.items[j],nodes[j]);
-                            if(seen[x.sourceId])throw Error('source_duplicate');
-                            seen[x.sourceId]=true;total++;
-                            if(all[x.sourceId]&&JSON.stringify(all[x.sourceId])!==JSON.stringify(x))throw Error('source_identity_conflict');
-                            all[x.sourceId]=x;
+                            var v=item(page.parsed.items[j],nodes[j]);
+                            if(seen[v.sourceId])fail('source_duplicate');
+                            seen[v.sourceId]=true;total++;
+                            if(all[v.sourceId]&&JSON.stringify(all[v.sourceId])!==JSON.stringify(v))fail('source_identity_conflict');
+                            all[v.sourceId]=v;
                         }
-                        if(total>c.count)throw Error('source_count_mismatch');
-                        if(!page.parsed.next){if(total!==c.count)throw Error('source_count_mismatch');done=true;break;}
-                        if(!nodes.length||total===c.count)throw Error('source_pagination_invalid');
+                        if(total>20000||(c.count!==null&&total>c.count))fail('source_count_mismatch');
+                        var hasNext=indexOfPage(page,c.id,p);
+                        if(!hasNext){
+                            if(c.count!==null&&total!==c.count)fail('source_count_mismatch');
+                            // Missing counters do not block nonempty read-only
+                            // observations. Empty without explicit zero is unsafe.
+                            // Root can legitimately contain only collection links.
+                            if(c.id&&c.count===null&&total===0)fail('source_empty_unverified');
+                            done=true;break;
+                        }
+                        if(!nodes.length||(c.count!==null&&total===c.count))fail('source_pagination_invalid');
                     }
-                    if(!done)throw Error('source_page_limit');
+                    if(!done)fail('source_page_limit');
+                    memberships.push({id:c.id,observed:total,ids:Object.keys(seen).sort()});
                 }
-                if(JSON.stringify(categories(parse(await read('/favorites/'),1,'index')))!==JSON.stringify(before))throw Error('source_categories_changed');
-                return {collections:before,items:Object.keys(all).sort().map(function(k){return all[k];})};
+                detail.phase='index_recheck';
+                if(JSON.stringify(categories(parse(await read('/favorites/'),1,'index')))!==JSON.stringify(before))fail('source_categories_changed');
+                return {collections:before,memberships:memberships,items:Object.keys(all).sort().map(function(k){return all[k];})};
             }
             try{
-                await status();var a=await pass(),b=await pass();await status();guard();
-                if(JSON.stringify(a)!==JSON.stringify(b))throw Error('source_snapshot_changed');
-                return {complete:true,authenticated:true,scope:initial.scope,items:b.items,collections:b.collections,requests:requests};
+                await status();var a=await pass(),b=await pass();detail.phase='status_recheck';await status();guard();
+                if(JSON.stringify(a)!==JSON.stringify(b))fail('source_snapshot_changed');
+                // Even with exact visible counts this is an observation, not an
+                // atomic provider snapshot. No automatic replay/write is authorized.
+                detail.phase='complete';
+                return {complete:true,authenticated:true,scope:initial.scope,items:b.items,collections:b.collections,requests:requests,
+                    evidence:{mode:'observation',collections:detail.collections,unknownCounts:detail.unknownCounts,pages:detail.pages,pathOnly:detail.pathOnly}};
             }finally{busy=false;}
         }
-        return Object.freeze({version:1,context:context,scan:scan});
+        return Object.freeze({version:1,context:context,scan:scan,report:function(){return lastReport?Object.assign({},lastReport):null;}});
     }
 
     function startPlugin() {
