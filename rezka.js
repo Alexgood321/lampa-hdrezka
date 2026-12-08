@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.19',
+        version: '1.7.20',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3225,7 +3225,7 @@ function candidateCard(item,answer,status){
     // Universal Sync source adapter, fixed-account opt-in pilot. No writes.
     // The local configured login is not independent proof of upstream identity.
     function rezkaUniversalSource(){
-        var busy=false,lastReport=null;
+        var busy=false,lastReport=null,lastVerified=null,lastContext=null,lastPaths=null;
         function configuration(){
             if(!isLoggedIn()||!getBridge()||getBridgeToken().length<32)return null;
             var domain=new URL(getDomain()),bridge=new URL(getBridge());
@@ -3236,11 +3236,11 @@ function candidateCard(item,answer,status){
         function context(){
             try{var c=configuration();return c?{scope:c.scope}:null;}catch(ignore){return null;}
         }
-        async function scan(){
+        async function scan(options){
             if(busy)throw Error('source_busy');
             var initial=configuration();if(!initial)throw Error('source_not_authenticated');
             busy=true;
-            var requests=0;
+            var requests=0,paths=Object.create(null);
             var detail={phase:'status',collections:0,unknownCounts:0,pages:0,pathOnly:0,checkedCards:0,requests:0};
             lastReport=detail;
             function fail(code){throw Error(code);}
@@ -3326,6 +3326,8 @@ function candidateCard(item,answer,status){
                 if(marker&&marker!==m[2])fail('source_identity_conflict');
                 if(!marker)detail.pathOnly++;
                 detail.checkedCards++;
+                if(paths[m[2]]&&paths[m[2]]!==u.pathname)fail('source_identity_conflict');
+                paths[m[2]]=u.pathname;
                 var kind=m[1].toLowerCase(),type=kind==='films'?'movie':kind==='series'||kind==='tv-series'?'tv':'';
                 return {sourceId:m[2],title:String(row.title||'').slice(0,200),year:String(row.year||''),kind:type};
             }
@@ -3395,16 +3397,48 @@ function candidateCard(item,answer,status){
                 return {collections:before,memberships:memberships,items:Object.keys(all).sort().map(function(k){return all[k];})};
             }
             try{
-                await status();var a=await pass(),b=await pass();detail.phase='status_recheck';await status();guard();
-                if(JSON.stringify(a)!==JSON.stringify(b))fail('source_snapshot_changed');
+                await status();var a=await pass(),b=a;
+                var fingerprint=JSON.stringify(a),sameScope=lastContext&&Object.keys(initial).every(function(k){return initial[k]===lastContext[k];});
+                var fast=!!(options&&options.forceFull===false&&sameScope&&lastVerified===fingerprint);
+                if(!fast){paths=Object.create(null);b=await pass();if(fingerprint!==JSON.stringify(b))fail('source_snapshot_changed');}
+                detail.phase='status_recheck';await status();guard();
+                lastVerified=fingerprint;lastContext=initial;lastPaths=paths;detail.passes=fast?1:2;
                 // Even with exact visible counts this is an observation, not an
                 // atomic provider snapshot. No automatic replay/write is authorized.
                 detail.phase='complete';
                 return {complete:true,authenticated:true,scope:initial.scope,items:b.items,collections:b.collections,requests:requests,
-                    evidence:{mode:'observation',collections:detail.collections,unknownCounts:detail.unknownCounts,pages:detail.pages,pathOnly:detail.pathOnly}};
+                    evidence:{mode:'observation',collections:detail.collections,unknownCounts:detail.unknownCounts,pages:detail.pages,pathOnly:detail.pathOnly,passes:detail.passes}};
             }finally{busy=false;}
         }
-        return Object.freeze({version:1,context:context,scan:scan,report:function(){return lastReport?Object.assign({},lastReport):null;}});
+        // Resolve an external identity only from a successfully observed member.
+        // Never export HTML, cookies, account labels or arbitrary URLs.
+        async function evidence(sourceId){
+            var initial=configuration();
+            if(busy||!initial||!lastContext||!lastPaths||!Object.keys(initial).every(function(k){return initial[k]===lastContext[k];})||
+                typeof sourceId!=='string'||!Object.prototype.hasOwnProperty.call(lastPaths,sourceId))throw Error('source_member_unverified');
+            var path=lastPaths[sourceId];
+            var html=await new Promise(function(resolve,reject){
+                var settled=false,t=setTimeout(function(){finish(null);},22000);
+                function finish(raw){if(settled)return;settled=true;clearTimeout(t);
+                    if(typeof raw!=='string'||raw.length>2000000)reject(Error('source_detail_failed'));else resolve(raw);}
+                try{rezkaFetchFavorites(path,function(err,raw){finish(err?null:raw);});}catch(ignore){finish(null);}
+            });
+            var current=configuration();
+            if(!current||!Object.keys(initial).every(function(k){return initial[k]===current[k];}))throw Error('source_scope_changed');
+            var ids=[],re=/initCDN(?:Series|Movies)Events\s*\(\s*(\d+)\s*,/g,m;
+            while((m=re.exec(html))!==null){if(ids.indexOf(m[1])<0)ids.push(m[1]);}
+            if(ids.length!==1||ids[0]!==sourceId)throw Error('source_detail_identity');
+            var doc=new DOMParser().parseFromString(html,'text/html');
+            if(doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]'))throw Error('source_detail_unverified');
+            var imdb=[],links=doc.querySelectorAll('.b-post__info a[href], .b-post__rating_table a[href]');
+            for(var i=0;i<links.length;i++){
+                try{var u=new URL(links[i].getAttribute('href'),initial.domain),v=u.pathname.match(/^\/title\/(tt\d{7,12})\/?$/);
+                    if(u.protocol==='https:'&&/^(?:www\.)?imdb\.com$/i.test(u.hostname)&&!u.username&&!u.password&&v&&imdb.indexOf(v[1])<0)imdb.push(v[1]);}catch(ignore){}
+            }
+            var orig=doc.querySelector('.b-post__origtitle');
+            return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,originalTitle:orig?String(orig.textContent||'').trim().slice(0,200):''};
+        }
+        return Object.freeze({version:1,context:context,scan:scan,evidence:evidence,report:function(){return lastReport?Object.assign({},lastReport):null;}});
     }
 
     function startPlugin() {

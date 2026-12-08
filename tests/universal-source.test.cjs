@@ -50,3 +50,6 @@ test('known count validates second page too',async()=>{const r=await harness({co
 test('visible pagination gap is rejected',async()=>assert.rejects(harness({count:'',paged:true,gap:true}).adapter.scan(),/source_pagination_gap/));
 test('empty category without explicit zero is rejected',async()=>assert.rejects(harness({count:'',empty:true}).adapter.scan(),/source_empty_unverified/));
 test('diagnostic counters are available after a failure, never account secrets',async()=>{const h=harness({count:'2'});await assert.rejects(h.adapter.scan());const r=h.adapter.report();assert.equal(r.phase,'collection');assert.ok(r.requests>0);assert.ok(!JSON.stringify(r).includes('token-fixed'));});
+
+test('unchanged automatic scan uses one complete pass, manual still uses two',async()=>{const h=harness();const a=await h.adapter.scan();const b=await h.adapter.scan({forceFull:false});const c=await h.adapter.scan({forceFull:true});assert.equal(a.evidence.passes,2);assert.equal(b.evidence.passes,1);assert.equal(b.requests,5);assert.equal(c.evidence.passes,2);});
+test('unobserved ID cannot resolve external evidence',async()=>{const h=harness();await h.adapter.scan();await assert.rejects(h.adapter.evidence('999'),/source_member_unverified/);});
