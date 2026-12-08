@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.20',
+        version: '1.7.21',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3224,6 +3224,37 @@ function candidateCard(item,answer,status){
 
     // Universal Sync source adapter, fixed-account opt-in pilot. No writes.
     // The local configured login is not independent proof of upstream identity.
+
+    // Film-specific metadata only. Never inspect arbitrary page-wide links,
+    // recommendation blocks or raw scripts for IMDb identity.
+    function rezkaUniversalIdentityMetadata(doc,domain,sourceId){
+        var imdb=[],links=doc.querySelectorAll('.b-post__info a[href], .b-post__rating_table a[href], .b-post__rating a[href], .b-post__info [itemprop="sameAs"][href]');
+        function accept(raw){
+            try{
+                var u=new URL(raw,domain),m=u.pathname.match(/^\/title\/(tt\d{7,12})\/?$/);
+                if(u.protocol==='https:'&&/^(?:www\.)?imdb\.com$/i.test(u.hostname)&&!u.username&&!u.password&&m&&imdb.indexOf(m[1])<0)imdb.push(m[1]);
+            }catch(ignore){}
+        }
+        for(var i=0;i<links.length;i++)accept(links[i].getAttribute('href'));
+        var orig=doc.querySelector('.b-post__origtitle'),originalTitle=orig?String(orig.textContent||'').trim().slice(0,200):'';
+        var directors=[],runtime=null,rows=doc.querySelectorAll('.b-post__info tr');
+        function name(n){n=String(n||'').trim();if(n&&n.length<=120&&directors.indexOf(n)<0&&directors.length<10)directors.push(n);}
+        for(var j=0;j<rows.length;j++){
+            var cells=rows[j].querySelectorAll('td,th');
+            if(cells.length<2)continue;
+            var label=String(cells[0].textContent||'').trim().toLowerCase().replace(/[:：]$/,'').trim(),value=cells[1];
+            if(/^(?:режисс[её]р|режисс[её]ры|director|directors)$/.test(label)){
+                var names=value.querySelectorAll('a[href], [itemprop="name"]');
+                for(var k=0;k<names.length;k++)name(names[k].textContent);
+            }
+            if(/^(?:время|продолжительность|runtime|duration)$/.test(label)){
+                var raw=String(value.textContent||'').trim(),m=raw.match(/^(\d{1,3})\s*(?:мин(?:ут[аы]?)?\.?|min(?:utes)?\.?)(?:\s*\/\s*\d{1,2}:\d{2})?$/i);
+                if(m&&Number(m[1])>=20&&Number(m[1])<=360)runtime=Number(m[1]);
+            }
+        }
+        return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,imdbConflict:imdb.length>1,originalTitle:originalTitle,directors:directors,runtime:runtime,identityVerified:true};
+    }
+
     function rezkaUniversalSource(){
         var busy=false,lastReport=null,lastVerified=null,lastContext=null,lastPaths=null;
         function configuration(){
@@ -3430,13 +3461,7 @@ function candidateCard(item,answer,status){
             if(ids.length!==1||ids[0]!==sourceId)throw Error('source_detail_identity');
             var doc=new DOMParser().parseFromString(html,'text/html');
             if(doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]'))throw Error('source_detail_unverified');
-            var imdb=[],links=doc.querySelectorAll('.b-post__info a[href], .b-post__rating_table a[href]');
-            for(var i=0;i<links.length;i++){
-                try{var u=new URL(links[i].getAttribute('href'),initial.domain),v=u.pathname.match(/^\/title\/(tt\d{7,12})\/?$/);
-                    if(u.protocol==='https:'&&/^(?:www\.)?imdb\.com$/i.test(u.hostname)&&!u.username&&!u.password&&v&&imdb.indexOf(v[1])<0)imdb.push(v[1]);}catch(ignore){}
-            }
-            var orig=doc.querySelector('.b-post__origtitle');
-            return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,originalTitle:orig?String(orig.textContent||'').trim().slice(0,200):''};
+            return rezkaUniversalIdentityMetadata(doc,initial.domain,sourceId);
         }
         return Object.freeze({version:1,context:context,scan:scan,evidence:evidence,report:function(){return lastReport?Object.assign({},lastReport):null;}});
     }

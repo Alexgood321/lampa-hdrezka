@@ -1,7 +1,7 @@
 'use strict';
 const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
 const src=fs.readFileSync(require.resolve('../rezka.js'),'utf8');
-const body=src.slice(src.indexOf('    function rezkaUniversalSource(){'),src.indexOf('    function startPlugin() {'));
+const body=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function startPlugin() {'));
 function harness(opts={}){
  const calls=[];let session='token-fixed-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
  const cat=opts.catId||'7';
@@ -53,3 +53,17 @@ test('diagnostic counters are available after a failure, never account secrets',
 
 test('unchanged automatic scan uses one complete pass, manual still uses two',async()=>{const h=harness();const a=await h.adapter.scan();const b=await h.adapter.scan({forceFull:false});const c=await h.adapter.scan({forceFull:true});assert.equal(a.evidence.passes,2);assert.equal(b.evidence.passes,1);assert.equal(b.requests,5);assert.equal(c.evidence.passes,2);});
 test('unobserved ID cannot resolve external evidence',async()=>{const h=harness();await h.adapter.scan();await assert.rejects(h.adapter.evidence('999'),/source_member_unverified/);});
+
+test('film metadata yields original title, explicit director and duration without guessing IDs',()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function rezkaUniversalSource(){'));
+ const c={URL};vm.createContext(c);vm.runInContext(body+'\nthis.parse=rezkaUniversalIdentityMetadata;',c);
+ const row=(label,val,names=[])=>({querySelectorAll:()=>[{textContent:label},{textContent:val,querySelectorAll:()=>names.map(textContent=>({textContent}))}]});
+ const doc={querySelector:()=>({textContent:'Original Film'}),querySelectorAll:s=>s==='.b-post__info tr'?[row('Режиссёр:','Director',['Director']),row('Время:','100 мин.')]:[]};
+ const result=c.parse(doc,'https://rezka.test','123');assert.equal(result.identityVerified,true);assert.equal(result.originalTitle,'Original Film');assert.equal(result.runtime,100);assert.deepEqual(Array.from(result.directors),['Director']);assert.equal(result.imdbId,null);
+});
+test('conflicting explicit IMDb links block fallback rather than choosing an ID',()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function rezkaUniversalSource(){'));
+ const c={URL};vm.createContext(c);vm.runInContext(body+'\nthis.parse=rezkaUniversalIdentityMetadata;',c);
+ const doc={querySelector:()=>null,querySelectorAll:s=>s==='.b-post__info tr'?[]:['https://www.imdb.com/title/tt1234567/','https://imdb.com/title/tt7654321/','https://example.test/title/tt9999999/'].map(url=>({getAttribute:()=>url}))};
+ const result=c.parse(doc,'https://rezka.test','123');assert.equal(result.imdbConflict,true);assert.equal(result.imdbId,null);
+});
