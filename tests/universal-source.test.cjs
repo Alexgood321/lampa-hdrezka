@@ -73,17 +73,17 @@ test('continue history parser retains observed episode, watched marker and expli
  const context={URL,Date,rezkaContinueHints:()=>({season:'2',episode:'3',voice:'Studio'})};
  vm.createContext(context);vm.runInContext(body+'\nthis.parse=rezkaUniversalContinueRows;',context);
  const make=(key,dt)=>({getAttribute:()=>key,querySelector:()=>({querySelector:()=>dt?{getAttribute:()=>dt}:null})});
- const items=[{url:'https://rezka.test/series/drama/123-title.html',title:'Title',details:'2026, сериал',date:'Сегодня',watched:true},
- {url:'https://rezka.test/films/drama/124-title.html',title:'Film',details:'2025',date:'Вчера',watched:false}];
+ const items=[{rowIndex:0,url:'https://rezka.test/series/drama/123-title.html',title:'Title',details:'2026, сериал',date:'Сегодня',watched:true},
+ {rowIndex:1,url:'https://rezka.test/films/drama/124-title.html',title:'Film',details:'2025',date:'Вчера',watched:false}];
  const rows=[make('videosave_1','2026-12-08T19:00:00+03:00'),make('videosave_2','2026-12-07 10:00')];
  const doc={title:'Досмотреть',querySelector:()=>null,querySelectorAll:()=>rows};
- const result=context.parse(doc,{items,error:''},'https://rezka.test');
+ const result=context.parse(doc,{items,error:'',rowCount:2,skipped:[]},'https://rezka.test');
  assert.equal(result.items[0].season,2);assert.equal(result.items[0].episode,3);
  assert.equal(result.items[0].watchedMarker,true);assert.equal(result.items[0].sourceDateMs,Date.parse('2026-12-08T19:00:00+03:00'));
  assert.equal(result.items[1].sourceDateMs,null);assert.equal(result.items[1].season,null);
  assert.ok(!('position' in result.items[0]));assert.ok(!('completed' in result.items[0]));
- assert.throws(()=>context.parse(doc,{items:items.slice(0,1)},'https://rezka.test'),/history_parser_partial/);
- rows[1]=make('videosave_1',null);assert.throws(()=>context.parse(doc,{items},'https://rezka.test'),/history_row_identity/);
+ assert.throws(()=>context.parse(doc,{items:items.slice(0,1),rowCount:2,skipped:[]},'https://rezka.test'),/history_parser_partial/);
+ rows[1]=make('videosave_1',null);assert.throws(()=>context.parse(doc,{items,rowCount:2,skipped:[]},'https://rezka.test'),/history_row_identity/);
 });
 test('history adapter is exported without writing history or playback',()=>{const h=harness();assert.equal(typeof h.adapter.history,'function');assert.equal(typeof h.adapter.historyEvidence,'function');});
 
@@ -91,13 +91,13 @@ test('actual history adapter uses authenticated double read, rejects changed row
  const body=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function startPlugin() {'));
  function fixture(opts={}){
   const calls=[];let reads=0;
-  const item={url:'https://rezka.test/series/drama/123-title.html',title:'Title',details:'2026, сериал',date:'Сегодня',watched:false,info:''};
+  const item={rowIndex:0,url:'https://rezka.test/series/drama/123-title.html',title:'Title',details:'2026, сериал',date:'Сегодня',watched:false,info:''};
   const context={URL,Date,Promise,JSON,Object,Error,setTimeout,clearTimeout,DOMParser:class{parseFromString(){return {title:'Досмотреть',querySelector:()=>null,querySelectorAll:()=>[{getAttribute:()=> 'videosave_1',querySelector:()=>null}]};}},
     isLoggedIn:()=>true,getBridge:()=>'https://bridge.test',getBridgeToken:()=>'private-test-token-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',getDomain:()=>'https://rezka.test',
     STORAGE:{login:'login'},Lampa:{Storage:{get:()=>''}},bridgeURL:p=>p,
     bridgeRequest:(p,post,ok)=>{assert.equal(post,false);calls.push(p);ok(JSON.stringify({ok:true,authenticated:!opts.unauth,origin:'https://rezka.test'}));},
     rezkaFetchFavorites:(p,done)=>{calls.push(p);done(null,String(++reads));},
-    rezkaParseContinue:html=>({error:'',items:[{...item,title:opts.change&&html==='2'?'Changed':item.title}]}),
+    rezkaParseContinue:html=>({error:'',rowCount:1,skipped:[],items:[{...item,title:opts.change&&html==='2'?'Changed':item.title}]}),
     rezkaContinueHints:()=>({season:'1',episode:'2',voice:'Studio'})};
   vm.createContext(context);vm.runInContext(body+'\nthis.adapter=rezkaUniversalSource();',context);return {adapter:context.adapter,calls};
  }
@@ -105,4 +105,18 @@ test('actual history adapter uses authenticated double read, rejects changed row
  assert.ok(!JSON.stringify(r).includes('private-test-token'));assert.ok(!JSON.stringify(r).includes('/series/'));
  await assert.rejects(fixture({change:true}).adapter.history(),/history_snapshot_changed/);
  await assert.rejects(fixture({unauth:true}).adapter.history(),/history_not_authenticated/);
+});
+
+test('skipped DOM row does not shift metadata onto the next valid card; all rows accounted for',()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalContinueRows('),src.indexOf('    function rezkaUniversalSource(){'));
+ const c={URL,Date,rezkaContinueHints:()=>({season:'1',episode:'2',voice:''})};vm.createContext(c);vm.runInContext(body+'\nthis.parse=rezkaUniversalContinueRows;',c);
+ const make=(key,dt)=>({getAttribute:()=>key,querySelector:()=>({querySelector:()=>dt?{getAttribute:()=>dt}:null})});
+ const rows=[make('videosave_1',null),make('videosave_2','2026-12-08T10:00:00Z'),make('videosave_3','2026-12-08T11:00:00Z')];
+ const doc={title:'Досмотреть',querySelector:()=>null,querySelectorAll:()=>rows};
+ const items=[{rowIndex:0,url:'https://rezka.test/series/drama/123-title.html',title:'One',details:'2026',date:'Today'},
+ {rowIndex:2,url:'https://rezka.test/series/drama/124-title.html',title:'Two',details:'2026',date:'Today'}];
+ const r=c.parse(doc,{items,rowCount:3,skipped:[{index:1,reason:'missing_link'}]},'https://rezka.test');
+ assert.equal(r.items[1].rowId,'videosave_3');assert.equal(r.items[1].sourceId,'124');assert.equal(r.items[1].sourceDateMs,Date.parse('2026-12-08T11:00:00Z'));assert.equal(r.diagnostics.rawRows,3);assert.equal(r.diagnostics.skippedRows,1);assert.equal(r.diagnostics.reasons.missing_link,1);
+ assert.throws(()=>c.parse(doc,{items,rowCount:3,skipped:[]},'https://rezka.test'),/history_parser_partial/);
+ assert.throws(()=>c.parse(doc,{items,rowCount:3,skipped:[{index:2,reason:'missing_link'}]},'https://rezka.test'),/history_parser_partial/);
 });

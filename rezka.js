@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.22',
+        version: '1.7.23',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -1753,17 +1753,17 @@
     function rezkaParseContinue(html) {
         var doc = new DOMParser().parseFromString(html, 'text/html');
         var rows = doc.querySelectorAll('.b-videosaves__list_item[id^="videosave"]');
-        var items = [];
+        var items = [], skipped = [];
         for (var i = 0; i < rows.length; i++) {
             var node = rows[i], link = node.querySelector('.td.title a[href]');
-            if (!link) continue;
+            if (!link) { skipped.push({index:i,reason:'missing_link'}); continue; }
             var url = rezkaSiteURL(link.getAttribute('href'));
-            if (!url) continue;
+            if (!url) { skipped.push({index:i,reason:'invalid_url'}); continue; }
             var copy = link.cloneNode(true);
             var subtitle = copy.querySelector('small');
             if (subtitle) subtitle.remove();
             var title = (copy.textContent || '').trim().replace(/\s+/g, ' ');
-            if (!title) continue;
+            if (!title) { skipped.push({index:i,reason:'missing_title'}); continue; }
             var info = node.querySelector('.td.info'), text = info ? info.textContent.trim() : '';
             var date = node.querySelector('.td.date');
             var action = info && info.querySelector('span');
@@ -1771,7 +1771,7 @@
             var poster = rezkaPosterURL(link.getAttribute('data-cover_url'));
             var details = node.querySelector('.td.title small');
             items.push({
-                title: title, url: url, poster: poster,
+                rowIndex:i, title: title, url: url, poster: poster,
                 info: text, details: details ? details.textContent.trim() : '',
                 date: date ? date.textContent.trim() : '',
                 watched: !!node.querySelector('.i-sprt.view.watched'),
@@ -1783,7 +1783,7 @@
             /loginForm|<title[^>]*>\s*(?:Вход|Login)/i.test(html)) {
             return { items: [], error: 'HDRezka требует повторной авторизации' };
         }
-        return { items: items, error: '' };
+        return { items: items, skipped:skipped, rowCount:rows.length, error: '' };
     }
 
     function rezkaContinueHints(text) {
@@ -3265,13 +3265,30 @@ function candidateCard(item,answer,status){
            /just a moment|checking your browser|attention required|^(?:вход|login|sign in)\s*$/i.test(String(doc.title||'')))
             throw Error('history_not_authenticated');
         var rows=doc.querySelectorAll('.b-videosaves__list_item[id^="videosave"]');
-        if(rows.length!==parsed.items.length||rows.length>3000)throw Error('history_parser_partial');
+        if(rows.length>3000)throw Error('history_row_limit');
+        var indexed=Object.create(null),skipped=Object.create(null),rejected=[];
+        // The UI parser can skip missing/deleted entries. Preserve the exact DOM
+        // index rather than pairing a compacted item array with unfiltered rows.
+        // Require an explicit accounting of every DOM row; no implicit skip.
+        if(parsed.rowCount!==rows.length||!Array.isArray(parsed.skipped))throw Error('history_parser_partial');
+        parsed.items.forEach(function(item){
+            var i=item.rowIndex;
+            if(!Number.isInteger(i)||i<0||i>=rows.length||indexed[i])throw Error('history_parser_partial');
+            indexed[i]=item;
+        });
+        parsed.skipped.forEach(function(x){
+            if(!x||!Number.isInteger(x.index)||x.index<0||x.index>=rows.length||indexed[x.index]||skipped[x.index]||
+               !['missing_link','invalid_url','missing_title'].includes(x.reason))throw Error('history_parser_partial');
+            skipped[x.index]=x.reason;
+        });
+        if(Object.keys(indexed).length+Object.keys(skipped).length!==rows.length)throw Error('history_parser_partial');
         if(!rows.length)throw Error('history_empty_unverified');
         var seen=Object.create(null),paths=Object.create(null),out=[];
         function label(v,n){return String(v||'').trim().replace(/\s+/g,' ').slice(0,n);}
         function number(v,max){return /^\d{1,4}$/.test(String(v||''))&&Number(v)<=max?Number(v):null;}
         for(var i=0;i<rows.length;i++){
-            var row=rows[i],item=parsed.items[i],key=String(row.getAttribute('id')||'');
+            var row=rows[i],item=indexed[i],key=String(row.getAttribute('id')||'');
+            if(skipped[i]){rejected.push({index:i,reason:skipped[i]});continue;}
             if(!/^videosave[a-zA-Z0-9_-]{1,80}$/.test(key)||seen[key])throw Error('history_row_identity');
             seen[key]=true;
             var u=new URL(item.url),m=u.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/(?:[^/]+\/)*([1-9]\d{0,11})(?:-[^/]+)?\.html\/?$/i);
@@ -3294,7 +3311,9 @@ function candidateCard(item,answer,status){
         }
         // Keep stable row order independent of the site's sort order.
         out.sort(function(a,b){return a.rowId.localeCompare(b.rowId);});
-        return {items:out,paths:paths};
+        if(!out.length)throw Error('history_empty_unverified');
+        var reasons=Object.create(null);rejected.forEach(function(x){reasons[x.reason]=(reasons[x.reason]||0)+1;});
+        return {items:out,paths:paths,rejected:rejected,diagnostics:{rawRows:rows.length,acceptedRows:out.length,skippedRows:rejected.length,reasons:reasons}};
     }
 
     function rezkaUniversalSource(){
@@ -3519,9 +3538,9 @@ function candidateCard(item,answer,status){
             }
             try{
                 await read(true);var a=parse(await read(false)),b=parse(await read(false));await read(true);guard();
-                if(JSON.stringify(a.items)!==JSON.stringify(b.items))throw Error('history_snapshot_changed');
+                if(JSON.stringify(a.items)!==JSON.stringify(b.items)||JSON.stringify(a.rejected)!==JSON.stringify(b.rejected))throw Error('history_snapshot_changed');
                 lastHistoryContext=initial;lastHistoryPaths=b.paths;
-                return {authenticated:true,scope:initial.scope,mode:'continue_observation',items:b.items,requests:4,fullHistory:false};
+                return {authenticated:true,scope:initial.scope,mode:'continue_observation',items:b.items,requests:4,fullHistory:false,diagnostics:b.diagnostics};
             }finally{busy=false;}
         }
         // Resolve an external identity only from a successfully observed member.
