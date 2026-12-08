@@ -86,3 +86,23 @@ test('continue history parser retains observed episode, watched marker and expli
  rows[1]=make('videosave_1',null);assert.throws(()=>context.parse(doc,{items},'https://rezka.test'),/history_row_identity/);
 });
 test('history adapter is exported without writing history or playback',()=>{const h=harness();assert.equal(typeof h.adapter.history,'function');assert.equal(typeof h.adapter.historyEvidence,'function');});
+
+test('actual history adapter uses authenticated double read, rejects changed rows and never exports HTML or URLs',async()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function startPlugin() {'));
+ function fixture(opts={}){
+  const calls=[];let reads=0;
+  const item={url:'https://rezka.test/series/drama/123-title.html',title:'Title',details:'2026, сериал',date:'Сегодня',watched:false,info:''};
+  const context={URL,Date,Promise,JSON,Object,Error,setTimeout,clearTimeout,DOMParser:class{parseFromString(){return {title:'Досмотреть',querySelector:()=>null,querySelectorAll:()=>[{getAttribute:()=> 'videosave_1',querySelector:()=>null}]};}},
+    isLoggedIn:()=>true,getBridge:()=>'https://bridge.test',getBridgeToken:()=>'private-test-token-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',getDomain:()=>'https://rezka.test',
+    STORAGE:{login:'login'},Lampa:{Storage:{get:()=>''}},bridgeURL:p=>p,
+    bridgeRequest:(p,post,ok)=>{assert.equal(post,false);calls.push(p);ok(JSON.stringify({ok:true,authenticated:!opts.unauth,origin:'https://rezka.test'}));},
+    rezkaFetchFavorites:(p,done)=>{calls.push(p);done(null,String(++reads));},
+    rezkaParseContinue:html=>({error:'',items:[{...item,title:opts.change&&html==='2'?'Changed':item.title}]}),
+    rezkaContinueHints:()=>({season:'1',episode:'2',voice:'Studio'})};
+  vm.createContext(context);vm.runInContext(body+'\nthis.adapter=rezkaUniversalSource();',context);return {adapter:context.adapter,calls};
+ }
+ const f=fixture(),r=await f.adapter.history();assert.deepEqual(f.calls,['/v1/status','/continue/','/continue/','/v1/status']);assert.equal(r.fullHistory,false);assert.equal(r.items[0].season,1);assert.equal(r.items[0].sourceDateMs,null);
+ assert.ok(!JSON.stringify(r).includes('private-test-token'));assert.ok(!JSON.stringify(r).includes('/series/'));
+ await assert.rejects(fixture({change:true}).adapter.history(),/history_snapshot_changed/);
+ await assert.rejects(fixture({unauth:true}).adapter.history(),/history_not_authenticated/);
+});
