@@ -1,0 +1,3 @@
+# Universal source pilot (1.7.17)
+
+Existing HDRezka exposes a read-only `LampaHDRezkaUniversal` adapter for Sync Pro. Fixed-account assumption explicitly accepted by the user; no upstream account ID claimed. Strict bridge status at both ends, context fencing during requests, category counts, complete pagination, independent DOM data-id vs canonical path ID, repeated membership scan. Does not write CUB, change playback, or store credentials. Source fixtures are synthetic; actual DOM contract must be tested. All collections are scanned as union for this pilot; only newly discovered items after a baseline may be reviewed for book, not existing library. No automatic history. No Netlify runtime change.

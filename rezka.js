@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.16',
+        version: '1.7.17',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3221,6 +3221,119 @@ function candidateCard(item,answer,status){
         }
     }
 
+
+    // Universal Sync source adapter, fixed-account opt-in pilot. No writes.
+    // The local configured login is not independent proof of upstream identity.
+    function rezkaUniversalSource(){
+        var busy=false;
+        function configuration(){
+            if(!isLoggedIn()||!getBridge()||getBridgeToken().length<32)return null;
+            var domain=new URL(getDomain()),bridge=new URL(getBridge());
+            if(domain.protocol!=='https:'||bridge.protocol!=='https:'||domain.username||domain.password||bridge.username||bridge.password)return null;
+            return {scope:JSON.stringify([domain.origin,bridge.origin]),domain:getDomain(),bridge:getBridge(),
+                token:getBridgeToken(),login:String(Lampa.Storage.get(STORAGE.login,'')||'')};
+        }
+        function context(){
+            try{var c=configuration();return c?{scope:c.scope}:null;}catch(ignore){return null;}
+        }
+        async function scan(){
+            if(busy)throw Error('source_busy');
+            var initial=configuration();if(!initial)throw Error('source_not_authenticated');
+            busy=true;
+            var requests=0;
+            function guard(){
+                var c=configuration();
+                if(!c||Object.keys(initial).some(function(k){return initial[k]!==c[k];}))throw Error('source_scope_changed');
+            }
+            function read(path){
+                guard();
+                if(++requests>80)throw Error('source_request_limit');
+                return new Promise(function(resolve,reject){
+                    var settled=false,t=setTimeout(function(){finish(null);},22000);
+                    function finish(html){
+                        if(settled)return;settled=true;clearTimeout(t);
+                        try{guard();}catch(e){reject(e);return;}
+                        if(typeof html!=='string'||html.length>2000000){reject(Error('source_read_failed'));return;}
+                        resolve(html);
+                    }
+                    try{rezkaFetchFavorites(path,function(err,html){finish(err?null:html);});}catch(ignore){finish(null);}
+                });
+            }
+            function status(){
+                guard();if(++requests>80)throw Error('source_request_limit');
+                return new Promise(function(resolve,reject){
+                    var settled=false,t=setTimeout(function(){finish(null);},22000);
+                    function finish(raw){
+                        if(settled)return;settled=true;clearTimeout(t);
+                        try{
+                            guard();
+                            var r=JSON.parse(raw);
+                            if(!r||r.ok!==true||r.authenticated!==true||r.origin!==new URL(initial.domain).origin)throw Error('source_not_authenticated');
+                            resolve();
+                        }catch(e){reject(Error('source_not_authenticated'));}
+                    }
+                    try{bridgeRequest(bridgeURL('/v1/status'),false,finish,function(){finish(null);});}catch(ignore){finish(null);}
+                });
+            }
+            function parse(html,p){
+                var doc=new DOMParser().parseFromString(html,'text/html'),r=rezkaParseFavorites(html,p);
+                if(r.error||!doc.querySelector('.b-favorites_content')||doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]'))throw Error('source_page_unverified');
+                if(doc.querySelectorAll('.b-content__inline_item').length!==r.items.length||
+                    doc.querySelectorAll('a.b-favorites_content__cats_list_link').length!==r.cats.length)throw Error('source_parser_partial');
+                return {doc:doc,parsed:r};
+            }
+            function categories(x){
+                var seen=Object.create(null);
+                if(!x.parsed.cats.length||x.parsed.cats.length>10)throw Error('source_categories_unverified');
+                return x.parsed.cats.map(function(c){
+                    var raw=String(c.count||'').trim();
+                    if(!/^[1-9]\d{0,11}$/.test(c.id)||seen[c.id]||!/^\d{1,5}$/.test(raw)||Number(raw)>20000)throw Error('source_category_count');
+                    seen[c.id]=true;return {id:c.id,count:Number(raw)};
+                }).sort(function(a,b){return a.id.localeCompare(b.id);});
+            }
+            function item(row,node){
+                var u=new URL(row.url),m=u.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/(?:[^/]+\/)*([1-9]\d{0,11})-[^/]+\.html\/?$/i);
+                if(u.origin!==new URL(initial.domain).origin||u.username||u.password||!m)throw Error('source_identity_unverified');
+                // A canonical path ID is checked against the actual card data-id.
+                // Do not infer identity from the slug if the independent marker is missing.
+                var id=node.getAttribute('data-id');
+                if(id!==m[2])throw Error('source_identity_unverified');
+                var type=m[1]==='films'?'movie':m[1]==='series'||m[1]==='tv-series'?'tv':'';
+                return {sourceId:id,title:String(row.title||'').slice(0,200),year:String(row.year||''),kind:type};
+            }
+            async function pass(){
+                var before=categories(parse(await read('/favorites/'),1)),all=Object.create(null);
+                for(var i=0;i<before.length;i++){
+                    var c=before[i],seen=Object.create(null),done=false,total=0;
+                    for(var p=1;p<=20;p++){
+                        var path='/favorites/'+c.id+'/'+(p>1?'page/'+p+'/':'');
+                        var page=parse(await read(path),p),nodes=page.doc.querySelectorAll('.b-content__inline_item');
+                        if(JSON.stringify(categories(page))!==JSON.stringify(before))throw Error('source_categories_changed');
+                        for(var j=0;j<page.parsed.items.length;j++){
+                            var x=item(page.parsed.items[j],nodes[j]);
+                            if(seen[x.sourceId])throw Error('source_duplicate');
+                            seen[x.sourceId]=true;total++;
+                            if(all[x.sourceId]&&JSON.stringify(all[x.sourceId])!==JSON.stringify(x))throw Error('source_identity_conflict');
+                            all[x.sourceId]=x;
+                        }
+                        if(total>c.count)throw Error('source_count_mismatch');
+                        if(!page.parsed.next){if(total!==c.count)throw Error('source_count_mismatch');done=true;break;}
+                        if(!nodes.length||total===c.count)throw Error('source_pagination_invalid');
+                    }
+                    if(!done)throw Error('source_page_limit');
+                }
+                if(JSON.stringify(categories(parse(await read('/favorites/'),1)))!==JSON.stringify(before))throw Error('source_categories_changed');
+                return {collections:before,items:Object.keys(all).sort().map(function(k){return all[k];})};
+            }
+            try{
+                await status();var a=await pass(),b=await pass();await status();guard();
+                if(JSON.stringify(a)!==JSON.stringify(b))throw Error('source_snapshot_changed');
+                return {complete:true,authenticated:true,scope:initial.scope,items:b.items,collections:b.collections,requests:requests};
+            }finally{busy=false;}
+        }
+        return Object.freeze({version:1,context:context,scan:scan});
+    }
+
     function startPlugin() {
         if (window.rezka_plugin_started) return;
         window.rezka_plugin_started = true;
@@ -3236,6 +3349,7 @@ function candidateCard(item,answer,status){
                 openRezka(Object.assign({},card),context,rec);
                 return true;
             }};
+            window.LampaHDRezkaUniversal=rezkaUniversalSource();
             rezkaFavoritesRegister();
             rezkaShelvesRegister();
             addSettings();
