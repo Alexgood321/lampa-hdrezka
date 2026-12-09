@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.27',
+        version: '1.7.28',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3453,7 +3453,7 @@ function candidateCard(item,answer,status){
 
     // Film-specific metadata only. Never inspect arbitrary page-wide links,
     // recommendation blocks or raw scripts for IMDb identity.
-    function rezkaUniversalIdentityMetadata(doc,domain,sourceId){
+    function rezkaUniversalIdentityMetadata(doc,domain,sourceId,verifiedKind){
         var imdb=[],links=doc.querySelectorAll('.b-post__info a[href], .b-post__rating_table a[href], .b-post__rating a[href], .b-post__info [itemprop="sameAs"][href]');
         function accept(raw){
             try{
@@ -3463,7 +3463,7 @@ function candidateCard(item,answer,status){
         }
         for(var i=0;i<links.length;i++)accept(links[i].getAttribute('href'));
         var orig=doc.querySelector('.b-post__origtitle'),originalTitle=orig?String(orig.textContent||'').trim().slice(0,200):'';
-        var directors=[],runtime=null,years=[],rows=doc.querySelectorAll('.b-post__info tr');
+        var directors=[],runtime=null,years=[],ranges=[],invalidYearRange=false,rows=doc.querySelectorAll('.b-post__info tr');
         function name(n){n=String(n||'').trim();if(n&&n.length<=120&&directors.indexOf(n)<0&&directors.length<10)directors.push(n);}
         for(var j=0;j<rows.length;j++){
             var cells=rows[j].querySelectorAll('td,th');
@@ -3474,15 +3474,25 @@ function candidateCard(item,answer,status){
                 for(var k=0;k<names.length;k++)name(names[k].textContent);
             }
             if(/^(?:год|год выпуска|год выхода|year|release year)$/.test(label)){
-                var y=String(value.textContent||'').trim().match(/^(19|20)\d{2}$/);
+                var yearText=String(value.textContent||'').trim(),y=yearText.match(/^(18|19|20)\d{2}$/);
                 if(y&&years.indexOf(y[0])<0)years.push(y[0]);
+                // A verified series' explicitly labelled run range identifies
+                // its premiere year. Never infer a movie year from a range.
+                if(verifiedKind==='tv'&&!y){
+                    var range=yearText.match(/^((?:18|19|20)\d{2})\s*[-–—]\s*((?:18|19|20)\d{2}|…|\.{3}|н\.?\s*в\.?|настоящее время)?$/i);
+                    if(range){
+                        if(range[2]&&/^\d{4}$/.test(range[2])&&Number(range[2])<Number(range[1]))invalidYearRange=true;
+                        else if(ranges.indexOf(range[1])<0)ranges.push(range[1]);
+                    }
+                }
             }
             if(/^(?:время|продолжительность|runtime|duration)$/.test(label)){
                 var raw=String(value.textContent||'').trim(),m=raw.match(/^(\d{1,3})\s*(?:мин(?:ут[аы]?)?\.?|min(?:utes)?\.?)(?:\s*\/\s*\d{1,2}:\d{2})?$/i);
                 if(m&&Number(m[1])>=20&&Number(m[1])<=360)runtime=Number(m[1]);
             }
         }
-        return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,imdbConflict:imdb.length>1,originalTitle:originalTitle,directors:directors,runtime:runtime,year:years.length===1?years[0]:'',identityVerified:true};
+        var allYears=years.concat(ranges).filter(function(y,i,a){return a.indexOf(y)===i;});
+        return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,imdbConflict:imdb.length>1,originalTitle:originalTitle,directors:directors,runtime:runtime,year:!invalidYearRange&&allYears.length===1?allYears[0]:'',identityVerified:true};
     }
 
 
@@ -3805,11 +3815,12 @@ function candidateCard(item,answer,status){
             if(ids.length!==1||ids[0]!==sourceId)throw Error('source_detail_identity');
             var doc=new DOMParser().parseFromString(html,'text/html');
             if(doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]'))throw Error('source_detail_unverified');
-            var metadata=rezkaUniversalIdentityMetadata(doc,initial.domain,sourceId);
-            metadata.kind=kinds.length===1?(kinds[0]==='Series'?'tv':'movie'):'';
+            var verifiedKind=kinds.length===1?(kinds[0]==='Series'?'tv':'movie'):'';
+            var metadata=rezkaUniversalIdentityMetadata(doc,initial.domain,sourceId,verifiedKind);
+            metadata.kind=verifiedKind;
             return metadata;
         }
-        return Object.freeze({version:1,historyEvidenceRevision:2,context:context,scan:scan,evidence:evidence,history:history,historyEvidence:function(id){return evidence(id,true);},report:function(){return lastReport?Object.assign({},lastReport):null;}});
+        return Object.freeze({version:1,historyEvidenceRevision:3,context:context,scan:scan,evidence:evidence,history:history,historyEvidence:function(id){return evidence(id,true);},report:function(){return lastReport?Object.assign({},lastReport):null;}});
     }
 
     function startPlugin() {
