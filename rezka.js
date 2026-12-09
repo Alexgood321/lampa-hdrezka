@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.25',
+        version: '1.7.26',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3238,7 +3238,7 @@ function candidateCard(item,answer,status){
         }
         for(var i=0;i<links.length;i++)accept(links[i].getAttribute('href'));
         var orig=doc.querySelector('.b-post__origtitle'),originalTitle=orig?String(orig.textContent||'').trim().slice(0,200):'';
-        var directors=[],runtime=null,rows=doc.querySelectorAll('.b-post__info tr');
+        var directors=[],runtime=null,years=[],rows=doc.querySelectorAll('.b-post__info tr');
         function name(n){n=String(n||'').trim();if(n&&n.length<=120&&directors.indexOf(n)<0&&directors.length<10)directors.push(n);}
         for(var j=0;j<rows.length;j++){
             var cells=rows[j].querySelectorAll('td,th');
@@ -3248,12 +3248,16 @@ function candidateCard(item,answer,status){
                 var names=value.querySelectorAll('a[href], [itemprop="name"]');
                 for(var k=0;k<names.length;k++)name(names[k].textContent);
             }
+            if(/^(?:год|год выпуска|год выхода|year|release year)$/.test(label)){
+                var y=String(value.textContent||'').trim().match(/^(19|20)\d{2}$/);
+                if(y&&years.indexOf(y[0])<0)years.push(y[0]);
+            }
             if(/^(?:время|продолжительность|runtime|duration)$/.test(label)){
                 var raw=String(value.textContent||'').trim(),m=raw.match(/^(\d{1,3})\s*(?:мин(?:ут[аы]?)?\.?|min(?:utes)?\.?)(?:\s*\/\s*\d{1,2}:\d{2})?$/i);
                 if(m&&Number(m[1])>=20&&Number(m[1])<=360)runtime=Number(m[1]);
             }
         }
-        return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,imdbConflict:imdb.length>1,originalTitle:originalTitle,directors:directors,runtime:runtime,identityVerified:true};
+        return {sourceId:sourceId,imdbId:imdb.length===1?imdb[0]:null,imdbConflict:imdb.length>1,originalTitle:originalTitle,directors:directors,runtime:runtime,year:years.length===1?years[0]:'',identityVerified:true};
     }
 
 
@@ -3571,14 +3575,16 @@ function candidateCard(item,answer,status){
             }
             var html=await rezkaUniversalRead(function(ok,fail){return rezkaFetchFavorites(path,function(err,raw){if(err)fail();else ok(raw);});},Date.now()+22000,guard,2000000,'source_detail_failed');
             guard();
-            var ids=[],re=/initCDN(?:Series|Movies)Events\s*\(\s*(\d+)\s*,/g,m;
-            while((m=re.exec(html))!==null){if(ids.indexOf(m[1])<0)ids.push(m[1]);}
+            var ids=[],kinds=[],re=/initCDN(Series|Movies)Events\s*\(\s*(\d+)\s*,/g,m;
+            while((m=re.exec(html))!==null){if(ids.indexOf(m[2])<0)ids.push(m[2]);if(kinds.indexOf(m[1])<0)kinds.push(m[1]);}
             if(ids.length!==1||ids[0]!==sourceId)throw Error('source_detail_identity');
             var doc=new DOMParser().parseFromString(html,'text/html');
             if(doc.querySelector('#challenge-form, .cf-challenge, form[action*="login"] input[name="login_password"]'))throw Error('source_detail_unverified');
-            return rezkaUniversalIdentityMetadata(doc,initial.domain,sourceId);
+            var metadata=rezkaUniversalIdentityMetadata(doc,initial.domain,sourceId);
+            metadata.kind=kinds.length===1?(kinds[0]==='Series'?'tv':'movie'):'';
+            return metadata;
         }
-        return Object.freeze({version:1,context:context,scan:scan,evidence:evidence,history:history,historyEvidence:function(id){return evidence(id,true);},report:function(){return lastReport?Object.assign({},lastReport):null;}});
+        return Object.freeze({version:1,historyEvidenceRevision:2,context:context,scan:scan,evidence:evidence,history:history,historyEvidence:function(id){return evidence(id,true);},report:function(){return lastReport?Object.assign({},lastReport):null;}});
     }
 
     function startPlugin() {
