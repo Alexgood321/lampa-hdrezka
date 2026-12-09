@@ -120,3 +120,14 @@ test('skipped DOM row does not shift metadata onto the next valid card; all rows
  assert.throws(()=>c.parse(doc,{items,rowCount:3,skipped:[]},'https://rezka.test'),/history_parser_partial/);
  assert.throws(()=>c.parse(doc,{items,rowCount:3,skipped:[{index:2,reason:'missing_link'}]},'https://rezka.test'),/history_parser_partial/);
 });
+
+test('titleless canonical row is quarantined by HD ID; no title guessed from URL',()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalContinueRows('),src.indexOf('    function rezkaUniversalSource(){'));
+ const c={URL,Date,rezkaContinueHints:()=>({season:'',episode:'',voice:''})};vm.createContext(c);vm.runInContext(body+'\nthis.parse=rezkaUniversalContinueRows;',c);
+ const rows=[{getAttribute:()=> 'videosave_1',querySelector:()=>null},{getAttribute:()=> 'videosave_2',querySelector:q=>q==='.td.title a[href]'?{getAttribute:()=>'/films/drama/999-old.html'}:null}];
+ const doc={title:'Досмотреть',querySelector:()=>null,querySelectorAll:()=>rows};
+ const r=c.parse(doc,{items:[{rowIndex:0,url:'https://rezka.test/films/drama/123-title.html',title:'Title',details:'2026',date:'Сегодня'}],rowCount:2,skipped:[{index:1,reason:'missing_title'}]},'https://rezka.test');
+ assert.equal(r.items.length,1);assert.equal(r.rejected[0].sourceId,'999');assert.equal(r.rejected[0].rowId,'videosave_2');assert.equal(r.diagnostics.skippedRows,1);
+ rows[1].querySelector=()=>({getAttribute:()=> 'https://other.test/films/drama/999-old.html'});
+ assert.equal(c.parse(doc,{items:[{rowIndex:0,url:'https://rezka.test/films/drama/123-title.html',title:'Title',details:'2026',date:'Сегодня'}],rowCount:2,skipped:[{index:1,reason:'missing_title'}]},'https://rezka.test').rejected[0].sourceId,null);
+});

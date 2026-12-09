@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.23',
+        version: '1.7.24',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -1763,7 +1763,8 @@
             var subtitle = copy.querySelector('small');
             if (subtitle) subtitle.remove();
             var title = (copy.textContent || '').trim().replace(/\s+/g, ' ');
-            if (!title) { skipped.push({index:i,reason:'missing_title'}); continue; }
+            if (!title) title=String(link.getAttribute('title')||'').trim().replace(/\s+/g,' ');
+            if (!title || title.length>200) { skipped.push({index:i,reason:'missing_title'}); continue; }
             var info = node.querySelector('.td.info'), text = info ? info.textContent.trim() : '';
             var date = node.querySelector('.td.date');
             var action = info && info.querySelector('span');
@@ -3288,9 +3289,23 @@ function candidateCard(item,answer,status){
         function number(v,max){return /^\d{1,4}$/.test(String(v||''))&&Number(v)<=max?Number(v):null;}
         for(var i=0;i<rows.length;i++){
             var row=rows[i],item=indexed[i],key=String(row.getAttribute('id')||'');
-            if(skipped[i]){rejected.push({index:i,reason:skipped[i]});continue;}
             if(!/^videosave[a-zA-Z0-9_-]{1,80}$/.test(key)||seen[key])throw Error('history_row_identity');
             seen[key]=true;
+            if(skipped[i]){
+                var link=row.querySelector('.td.title a[href]'),sourceId=null;
+                // Quarantine an identifiable row, never promote it to a new
+                // playback when its title becomes available on a later scan.
+                if(skipped[i]==='missing_title'&&link&&typeof link.getAttribute==='function'){
+                    try{
+                        var qurl=new URL(link.getAttribute('href'),domain),qm=qurl.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/(?:[^/]+\/)*([1-9]\d{0,11})(?:-[^/]+)?\.html\/?$/i);
+                        if(qm&&qurl.origin===new URL(domain).origin&&!qurl.username&&!qurl.password){
+                            if(paths[qm[2]]&&paths[qm[2]]!==qurl.pathname)throw Error('history_media_conflict');
+                            sourceId=qm[2];paths[sourceId]=qurl.pathname;
+                        }
+                    }catch(e){if(e&&e.message==='history_media_conflict')throw e;}
+                }
+                rejected.push({rowId:key,sourceId:sourceId,reason:skipped[i]});continue;
+            }
             var u=new URL(item.url),m=u.pathname.match(/^\/(films|series|tv-series|cartoons|animation|anime|documentary|shows)\/(?:[^/]+\/)*([1-9]\d{0,11})(?:-[^/]+)?\.html\/?$/i);
             if(!m||u.origin!==new URL(domain).origin||u.username||u.password)throw Error('history_media_identity');
             if(paths[m[2]]&&paths[m[2]]!==u.pathname)throw Error('history_media_conflict');
@@ -3312,6 +3327,7 @@ function candidateCard(item,answer,status){
         // Keep stable row order independent of the site's sort order.
         out.sort(function(a,b){return a.rowId.localeCompare(b.rowId);});
         if(!out.length)throw Error('history_empty_unverified');
+        rejected.sort(function(a,b){return a.rowId.localeCompare(b.rowId);});
         var reasons=Object.create(null);rejected.forEach(function(x){reasons[x.reason]=(reasons[x.reason]||0)+1;});
         return {items:out,paths:paths,rejected:rejected,diagnostics:{rawRows:rows.length,acceptedRows:out.length,skippedRows:rejected.length,reasons:reasons}};
     }
@@ -3540,7 +3556,7 @@ function candidateCard(item,answer,status){
                 await read(true);var a=parse(await read(false)),b=parse(await read(false));await read(true);guard();
                 if(JSON.stringify(a.items)!==JSON.stringify(b.items)||JSON.stringify(a.rejected)!==JSON.stringify(b.rejected))throw Error('history_snapshot_changed');
                 lastHistoryContext=initial;lastHistoryPaths=b.paths;
-                return {authenticated:true,scope:initial.scope,mode:'continue_observation',items:b.items,requests:4,fullHistory:false,diagnostics:b.diagnostics};
+                return {authenticated:true,scope:initial.scope,mode:'continue_observation',items:b.items,requests:4,fullHistory:false,diagnostics:b.diagnostics,quarantine:b.rejected,snapshotProof:2};
             }finally{busy=false;}
         }
         // Resolve an external identity only from a successfully observed member.
