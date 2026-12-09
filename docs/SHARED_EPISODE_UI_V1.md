@@ -1,0 +1,3 @@
+# HDRezka 1.7.27 shared episode UI
+
+KinoPub-style seasons and independent voice/quality controls; free quality requested explicitly, no silent fallback. Ordered episodes, stale-play guards and exact legacy resume tuple. Sync Pro 0.2.4 read projection after verified film mapping and unique matching season inventory; explicit per-episode user confirmation available when automatic mapping is unavailable. Manual actions affect shared Supabase state only, no automatic import or provider toggles. Existing native/Netlify tracking, history source and CUB delivery unchanged. No promise of automatic HDRezka capture outside existing pilot. Rollback 1.7.26.

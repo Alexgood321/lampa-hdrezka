@@ -339,3 +339,27 @@ test('cloud resume opens verified page and selection without auto-play or Netlif
   assert.equal(h.w.LampaHDRezkaResume.open({...card,id:4321},rec,{}),false);
   assert.equal(h.pushes.length,1);
 });
+
+test('exact legacy resume position is fenced by provider episode and translator',()=>{
+ const src=original.replace('    bootstrap();\n})();','    window.__resumePosition=rezkaExactResumePosition;\n})();');
+ const w={};vm.runInNewContext(src,{window:w,console:{log(){}}});
+ const movie={rezka_resume_position:345,rezka_resume_film_id:'9',rezka_resume_season:'2',rezka_resume_episode:'3',rezka_resume_translator:'4'};
+ assert.equal(w.__resumePosition(movie,{is_series:true,film_id:'9'},{id:'4'},{id:'2'},{episode_id:'3'}),345);
+ assert.equal(w.__resumePosition(movie,{is_series:true,film_id:'9'},{id:'4'},{id:'2'},{episode_id:'4'}),0);
+ assert.equal(w.__resumePosition(movie,{is_series:true,film_id:'9'},{id:'5'},{id:'2'},{episode_id:'3'}),0);
+});
+test('shared status palette distinguishes started, inferred and reset',()=>{
+ const src=original.replace('    bootstrap();\n})();','    window.__ui=episodeUiV1;\n})();');
+ const w={};vm.runInNewContext(src,{window:w,console:{log(){}}});
+ assert.match(w.__ui({status:'done'}).rowStyle,/#244d38/);
+ assert.match(w.__ui({status:'inferred'}).rowStyle,/#2b4335/);
+ assert.match(w.__ui({status:'started'}).rowStyle,/#57442c/);
+ assert.match(w.__ui({status:'started'}).label,/без таймкода/);
+ assert.equal(w.__ui({status:'none'}).rowStyle,'');
+});
+
+test('mismatched detail page id does not open a playable episode',()=>{
+ const h=harness({response:'<script>initCDNMoviesEvents(999,456,0,0)</script>'});
+ h.Lampa.Activity.push({component:'rezka_online',movie:{title:'Test',rezka_url:'https://flymaterez.net/films/drama/123-test.html'}});
+ assert.ok(h.errors.some(x=>/конфликт идентификатора/.test(x)));
+});
