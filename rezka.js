@@ -21,7 +21,7 @@
      * ==================================================== */
     var manifest = {
         type: 'video',
-        version: '1.7.24',
+        version: '1.7.25',
         name: 'HDREZKA',
         description: 'Просмотр и коллекции избранного HDRezka',
         component: 'rezka_online'
@@ -3332,6 +3332,28 @@ function candidateCard(item,answer,status){
         return {items:out,paths:paths,rejected:rejected,diagnostics:{rawRows:rows.length,acceptedRows:out.length,skippedRows:rejected.length,reasons:reasons}};
     }
 
+    // Each adapter operation has a hard total budget in addition to the
+    // per-request limit. Timeout aborts the actual XHR and ignores late replies.
+    function rezkaUniversalRead(start,deadline,guard,max,code){
+        return new Promise(function(resolve,reject){
+            var handle=null,settled=false,remaining=deadline-Date.now(),timer=null;
+            if(remaining<=0){reject(Error('source_deadline'));return;}
+            function finish(raw,error){
+                if(settled)return;
+                settled=true;clearTimeout(timer);
+                if(error&&handle&&typeof handle.abort==='function')try{handle.abort();}catch(ignore){}
+                try{
+                    guard();
+                    if(error)throw Error(error);
+                    if(Date.now()>deadline)throw Error('source_deadline');
+                    if(typeof raw!=='string'||raw.length>max)throw Error(code);
+                    resolve(raw);
+                }catch(e){reject(e);}
+            }
+            timer=setTimeout(function(){finish(null,Date.now()>=deadline?'source_deadline':code);},Math.min(22000,remaining));
+            try{handle=start(function(raw){finish(raw,null);},function(){finish(null,code);});}catch(ignore){finish(null,code);}
+        });
+    }
     function rezkaUniversalSource(){
         var busy=false,lastReport=null,lastVerified=null,lastContext=null,lastPaths=null,lastHistoryContext=null,lastHistoryPaths=null;
         function configuration(){
@@ -3348,6 +3370,7 @@ function candidateCard(item,answer,status){
             if(busy)throw Error('source_busy');
             var initial=configuration();if(!initial)throw Error('source_not_authenticated');
             busy=true;
+            var deadline=Date.now()+150000;
             var requests=0,paths=Object.create(null);
             var detail={phase:'status',collections:0,unknownCounts:0,pages:0,pathOnly:0,checkedCards:0,requests:0};
             lastReport=detail;
@@ -3359,32 +3382,14 @@ function candidateCard(item,answer,status){
             function read(path){
                 guard();
                 if((detail.requests=++requests)>80)throw Error('source_request_limit');
-                return new Promise(function(resolve,reject){
-                    var settled=false,t=setTimeout(function(){finish(null);},22000);
-                    function finish(html){
-                        if(settled)return;settled=true;clearTimeout(t);
-                        try{guard();}catch(e){reject(e);return;}
-                        if(typeof html!=='string'||html.length>2000000){reject(Error('source_read_failed'));return;}
-                        resolve(html);
-                    }
-                    try{rezkaFetchFavorites(path,function(err,html){finish(err?null:html);});}catch(ignore){finish(null);}
-                });
+                return rezkaUniversalRead(function(ok,fail){return rezkaFetchFavorites(path,function(err,html){if(err)fail();else ok(html);});},deadline,guard,2000000,'source_read_failed');
             }
-            function status(){
+            async function status(){
                 guard();if((detail.requests=++requests)>80)throw Error('source_request_limit');
-                return new Promise(function(resolve,reject){
-                    var settled=false,t=setTimeout(function(){finish(null);},22000);
-                    function finish(raw){
-                        if(settled)return;settled=true;clearTimeout(t);
-                        try{
-                            guard();
-                            var r=JSON.parse(raw);
-                            if(!r||r.ok!==true||r.authenticated!==true||r.origin!==new URL(initial.domain).origin)throw Error('source_not_authenticated');
-                            resolve();
-                        }catch(e){reject(Error('source_not_authenticated'));}
-                    }
-                    try{bridgeRequest(bridgeURL('/v1/status'),false,finish,function(){finish(null);});}catch(ignore){finish(null);}
-                });
+                var raw=await rezkaUniversalRead(function(ok,fail){return bridgeRequest(bridgeURL('/v1/status'),false,ok,fail);},deadline,guard,2000000,'source_status_failed');
+                var r;
+                try{r=JSON.parse(raw);}catch(ignore){throw Error('source_not_authenticated');}
+                if(!r||r.ok!==true||r.authenticated!==true||r.origin!==new URL(initial.domain).origin)throw Error('source_not_authenticated');
             }
             function parse(html,p,phase){
                 var doc=new DOMParser().parseFromString(html,'text/html'),r=rezkaParseFavorites(html,p);
@@ -3523,30 +3528,24 @@ function candidateCard(item,answer,status){
             if(busy)throw Error('source_busy');
             var initial=configuration();if(!initial)throw Error('history_not_authenticated');
             busy=true;
+            var deadline=Date.now()+80000;
             // Do not retain eligible paths after any failed scan.
             lastHistoryContext=null;lastHistoryPaths=null;
             function guard(){
                 var c=configuration();
                 if(!c||Object.keys(initial).some(function(k){return initial[k]!==c[k];}))throw Error('source_scope_changed');
             }
-            function read(status){
+            async function read(status){
                 guard();
-                return new Promise(function(resolve,reject){
-                    var settled=false,t=setTimeout(function(){finish(null);},22000);
-                    function finish(raw){
-                        if(settled)return;settled=true;clearTimeout(t);
-                        try{
-                            guard();
-                            if(typeof raw!=='string'||raw.length>3000000)throw Error('history_read_failed');
-                            if(status){var r=JSON.parse(raw);if(!r||r.ok!==true||r.authenticated!==true||r.origin!==new URL(initial.domain).origin)throw Error('history_not_authenticated');}
-                            resolve(raw);
-                        }catch(e){reject(e);}
-                    }
-                    try{
-                        if(status)bridgeRequest(bridgeURL('/v1/status'),false,finish,function(){finish(null);});
-                        else rezkaFetchFavorites('/continue/',function(err,raw){finish(err?null:raw);});
-                    }catch(ignore){finish(null);}
-                });
+                var raw=await rezkaUniversalRead(function(ok,fail){
+                    if(status)return bridgeRequest(bridgeURL('/v1/status'),false,ok,fail);
+                    return rezkaFetchFavorites('/continue/',function(err,html){if(err)fail();else ok(html);});
+                },deadline,guard,3000000,'history_read_failed');
+                if(status){
+                    var r;try{r=JSON.parse(raw);}catch(ignore){throw Error('history_not_authenticated');}
+                    if(!r||r.ok!==true||r.authenticated!==true||r.origin!==new URL(initial.domain).origin)throw Error('history_not_authenticated');
+                }
+                return raw;
             }
             function parse(raw){
                 var doc=new DOMParser().parseFromString(raw,'text/html');
@@ -3566,14 +3565,12 @@ function candidateCard(item,answer,status){
             if(busy||!initial||!ctx||!paths||!Object.keys(initial).every(function(k){return initial[k]===ctx[k];})||
                 typeof sourceId!=='string'||!Object.prototype.hasOwnProperty.call(paths,sourceId))throw Error('source_member_unverified');
             var path=paths[sourceId];
-            var html=await new Promise(function(resolve,reject){
-                var settled=false,t=setTimeout(function(){finish(null);},22000);
-                function finish(raw){if(settled)return;settled=true;clearTimeout(t);
-                    if(typeof raw!=='string'||raw.length>2000000)reject(Error('source_detail_failed'));else resolve(raw);}
-                try{rezkaFetchFavorites(path,function(err,raw){finish(err?null:raw);});}catch(ignore){finish(null);}
-            });
-            var current=configuration();
-            if(!current||!Object.keys(initial).every(function(k){return initial[k]===current[k];}))throw Error('source_scope_changed');
+            function guard(){
+                var current=configuration();
+                if(!current||!Object.keys(initial).every(function(k){return initial[k]===current[k];}))throw Error('source_scope_changed');
+            }
+            var html=await rezkaUniversalRead(function(ok,fail){return rezkaFetchFavorites(path,function(err,raw){if(err)fail();else ok(raw);});},Date.now()+22000,guard,2000000,'source_detail_failed');
+            guard();
             var ids=[],re=/initCDN(?:Series|Movies)Events\s*\(\s*(\d+)\s*,/g,m;
             while((m=re.exec(html))!==null){if(ids.indexOf(m[1])<0)ids.push(m[1]);}
             if(ids.length!==1||ids[0]!==sourceId)throw Error('source_detail_identity');

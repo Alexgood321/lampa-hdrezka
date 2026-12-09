@@ -131,3 +131,23 @@ test('titleless canonical row is quarantined by HD ID; no title guessed from URL
  rows[1].querySelector=()=>({getAttribute:()=> 'https://other.test/films/drama/999-old.html'});
  assert.equal(c.parse(doc,{items:[{rowIndex:0,url:'https://rezka.test/films/drama/123-title.html',title:'Title',details:'2026',date:'Сегодня'}],rowCount:2,skipped:[{index:1,reason:'missing_title'}]},'https://rezka.test').rejected[0].sourceId,null);
 });
+
+test('universal transport aborts a hung request at the total deadline and ignores late reply',async()=>{
+ const code=src.slice(src.indexOf('    function rezkaUniversalRead('),src.indexOf('    function rezkaUniversalSource(){'));
+ let now=1000,callback,aborts=0,timer;
+ const c={Promise,Error,Date:{now:()=>now},setTimeout:(fn,delay)=>{timer={fn,delay};return 1;},clearTimeout:()=>{}};
+ vm.createContext(c);vm.runInContext(code+'\nthis.read=rezkaUniversalRead;',c);
+ const promise=c.read(ok=>{callback=ok;return {abort:()=>aborts++};},1500,()=>{},100,'source_read_failed');
+ assert.equal(timer.delay,500);now=1500;timer.fn();
+ await assert.rejects(promise,/source_deadline/);assert.equal(aborts,1);callback('late');assert.equal(aborts,1);
+ await assert.rejects(c.read(()=>{throw Error('should not start');},1500,()=>{},100,'source_read_failed'),/source_deadline/);
+});
+test('source scan releases busy lock after total deadline',async()=>{
+ let now=1000,active,aborts=0,hang=true;
+ const h=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function startPlugin() {'));
+ const context={URL,Promise,JSON,Object,Error,Date:{now:()=>now},setTimeout:(fn,delay)=>{active={fn,delay};return 1;},clearTimeout:()=>{},isLoggedIn:()=>true,getBridge:()=>'https://bridge.test',getBridgeToken:()=>'test-token-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',getDomain:()=>'https://rezka.test',STORAGE:{login:'login'},Lampa:{Storage:{get:()=>''}},bridgeURL:p=>p,
+ bridgeRequest:(p,post,ok)=>{if(!hang)ok(JSON.stringify({ok:true,authenticated:false,origin:'https://rezka.test'}));return {abort:()=>aborts++};}};
+ vm.createContext(context);vm.runInContext(h+'\nthis.adapter=rezkaUniversalSource();',context);
+ const job=context.adapter.scan();assert.equal(active.delay,22000);now=151000;active.fn();await assert.rejects(job,/source_deadline/);assert.equal(aborts,1);
+ hang=false;await assert.rejects(context.adapter.scan(),/source_not_authenticated/);
+});
