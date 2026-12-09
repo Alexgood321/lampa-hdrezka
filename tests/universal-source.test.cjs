@@ -151,3 +151,13 @@ test('source scan releases busy lock after total deadline',async()=>{
  const job=context.adapter.scan();assert.equal(active.delay,22000);now=151000;active.fn();await assert.rejects(job,/source_deadline/);assert.equal(aborts,1);
  hang=false;await assert.rejects(context.adapter.scan(),/source_not_authenticated/);
 });
+
+test('verified detail only accepts exact labelled single release year',()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function rezkaUniversalSource(){'));
+ const c={URL};vm.createContext(c);vm.runInContext(body+'\nthis.parse=rezkaUniversalIdentityMetadata;',c);
+ const row=(label,value)=>({querySelectorAll:()=>[{textContent:label},{textContent:value,querySelectorAll:()=>[]}]});
+ const doc=rows=>({querySelector:()=>null,querySelectorAll:q=>q==='.b-post__info tr'?rows:[]});
+ assert.equal(c.parse(doc([row('Год выпуска:','2021')]),'https://rezka.test','123').year,'2021');
+ assert.equal(c.parse(doc([row('Год выпуска:','2021–2024')]),'https://rezka.test','123').year,'');
+ assert.equal(c.parse(doc([row('Год выпуска:','2021'),row('Год:','2022')]),'https://rezka.test','123').year,'');
+});
