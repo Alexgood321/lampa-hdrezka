@@ -161,3 +161,18 @@ test('verified detail only accepts exact labelled single release year',()=>{
  assert.equal(c.parse(doc([row('Год выпуска:','2021–2024')]),'https://rezka.test','123').year,'');
  assert.equal(c.parse(doc([row('Год выпуска:','2021'),row('Год:','2022')]),'https://rezka.test','123').year,'');
 });
+
+test('verified series premiere range is accepted; movies, contradictory and reversed ranges are not',()=>{
+ const body=src.slice(src.indexOf('    function rezkaUniversalIdentityMetadata('),src.indexOf('    function rezkaUniversalSource(){'));
+ const c={URL};vm.createContext(c);vm.runInContext(body+'\nthis.parse=rezkaUniversalIdentityMetadata;',c);
+ const row=(label,value)=>({querySelectorAll:()=>[{textContent:label},{textContent:value,querySelectorAll:()=>[]}]});
+ const doc=rows=>({querySelector:()=>null,querySelectorAll:q=>q==='.b-post__info tr'?rows:[]});
+ const parse=(v,k)=>c.parse(doc([row('Год выпуска:',v)]),'https://rezka.test','123',k).year;
+ assert.equal(parse('2021–2024','tv'),'2021');
+ assert.equal(parse('2021 — настоящее время','tv'),'2021');
+ assert.equal(parse('2021–','tv'),'2021');
+ assert.equal(parse('2024–2021','tv'),'');
+ assert.equal(parse('2021–2024','movie'),'');
+ assert.equal(parse('2021, 2024','tv'),'');
+ assert.equal(c.parse(doc([row('Год выпуска:','2021–2024'),row('Год:','2022')]),'https://rezka.test','123','tv').year,'');
+});
